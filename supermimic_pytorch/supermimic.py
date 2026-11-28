@@ -697,6 +697,104 @@ class Critic(Module):
 
         return masked_mean(loss, mask)
 
+# physics priors - Xing et al. (2026, DynaMimic)
+
+class LagrangianPrior(Module):
+    def __init__(
+        self,
+        dim_positions: int,
+        dim_velocities: int | None = None,
+        *,
+        num_contacts: int = 0,
+        dim_contact_wrench: int = 6,
+        pred_residual_force: bool = True,
+        dt: float = 0.02,
+        damping: float = 1e-4,
+        mass_matrix_fn: Callable | None = None,
+        bias_forces_fn: Callable | None = None,
+        contact_jacobian_fn: Callable | None = None,
+        actuation_fn: Callable | None = None,
+        integrate_fn: Callable | None = None
+    ):
+        super().__init__()
+        dim_velocities = default(dim_velocities, dim_positions)
+        assert dim_positions > 0 and dim_velocities > 0 and num_contacts >= 0 and dim_contact_wrench > 0
+        assert dt > 0. and damping >= 0.
+        assert dim_positions == dim_velocities or exists(integrate_fn), '`integrate_fn` required when `dim_positions != dim_velocities`'
+        assert num_contacts == 0 or exists(contact_jacobian_fn), '`contact_jacobian_fn` required when `num_contacts > 0`'
+
+        self.dim_positions = dim_positions
+        self.dim_velocities = dim_velocities
+        self.num_contacts = num_contacts
+        self.dim_contact_wrench = dim_contact_wrench
+        self.dim_wrenches = num_contacts * dim_contact_wrench
+        self.has_contacts = self.dim_wrenches > 0
+        self.pred_residual_force = pred_residual_force
+        self.dim_in = self.dim_wrenches + (dim_velocities if pred_residual_force else 0)
+
+        self.dt = dt
+        self.damping = damping
+        self.has_damping = damping > 0.
+
+        self.mass_matrix_fn = mass_matrix_fn
+        self.bias_forces_fn = bias_forces_fn
+        self.contact_jacobian_fn = contact_jacobian_fn
+        self.actuation_fn = actuation_fn
+        self.integrate_fn = integrate_fn
+
+    def forward(
+        self,
+        state: Tensor,
+        action: Tensor,
+        physics_params: Tensor | None = None,
+        sim_context: Tensor | None = None
+    ) -> Tensor:
+        dim_extra = state.shape[-1] - self.dim_positions - self.dim_velocities
+        assert dim_extra >= 0
+
+        positions, velocities, extra_state = state.split((self.dim_positions, self.dim_velocities, dim_extra), dim = -1)
+        batch, device, dtype = positions.shape[0], positions.device, positions.dtype
+
+        # motor forces minus passive forces like gravity and motion coupling
+
+        net_force = self.actuation_fn(positions, velocities, action) if exists(self.actuation_fn) else pad_left_at_dim(action[:, :self.dim_velocities], max(0, self.dim_velocities - action.shape[-1]), dim = -1)
+
+        if exists(self.bias_forces_fn):
+            net_force = net_force - self.bias_forces_fn(positions, velocities)
+
+        # turn predicted contact forces into joint forces and add any leftover unmodeled forces
+
+        if exists(physics_params):
+            assert_shape(physics_params, 'b d', b = batch, d = self.dim_in)
+            contact_wrenches, residual_force = physics_params.split((self.dim_wrenches, self.dim_in - self.dim_wrenches), dim = -1)
+
+            if self.has_contacts:
+                contact_jacobian = self.contact_jacobian_fn(positions).reshape(batch, self.dim_wrenches, self.dim_velocities)
+                net_force = net_force + einx.dot('b k v, b k -> b v', contact_jacobian, contact_wrenches)
+
+            if self.pred_residual_force:
+                net_force = net_force + residual_force
+
+        # get accelerations from force and mass, adding a small offset to keep the solve stable
+
+        if exists(self.mass_matrix_fn):
+            mass_matrix = self.mass_matrix_fn(positions)
+            if self.has_damping:
+                mass_matrix = mass_matrix + self.damping * torch.eye(self.dim_velocities, device = device, dtype = dtype)
+            accelerations = torch.linalg.solve(mass_matrix, net_force)
+        else:
+            accelerations = net_force / (1. + self.damping)
+
+        # step velocities and positions forward by one timestep
+
+        if exists(self.integrate_fn):
+            next_positions, next_velocities = self.integrate_fn(positions, velocities, accelerations, self.dt)
+        else:
+            next_velocities = velocities + self.dt * accelerations
+            next_positions = positions + self.dt * next_velocities
+
+        return safe_cat((next_positions, next_velocities, extra_state), dim = -1)
+
 # world model
 
 Predictions = namedtuple('Predictions', ('state', 'terminal', 'reward', 'contacts'), defaults = (None,))
@@ -732,7 +830,11 @@ class WorldModel(Module):
         dim_explorative_latent: int = 0,
         explorative_latent_scale: float = 0.25,
         antithetic_explorative_latent: bool = True,
-        state_normalizer: WelfordNormalizer | bool | None = None
+        state_normalizer: WelfordNormalizer | bool | None = None,
+        physics_prior: Module | Callable | None = None,
+        dim_physics_params: int | None = None,
+        zero_init_physics_pred: bool = True,
+        physics_reg_weight: float = 0.
     ):
         super().__init__()
         assert len(dim_hiddens) > 0
@@ -740,6 +842,7 @@ class WorldModel(Module):
         assert 0. < rollout_loss_decay <= 1., '`rollout_loss_decay` must be in (0, 1]'
         assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
         assert jacobian_reg_weight >= 0. and jacobian_reg_margin >= 0.
+        assert physics_reg_weight >= 0.
 
         # explorative modeling - Gladstone et al. (2026); antithetic pairing - Jia et al. (2025)
 
@@ -767,21 +870,34 @@ class WorldModel(Module):
 
         # predictions
 
+        self.physics_prior = physics_prior
+        self.structured_input = getattr(physics_prior, 'structured_input', False)
+        dim_physics_params = default(dim_physics_params, getattr(physics_prior, 'dim_in', 0) if exists(physics_prior) else 0)
+        assert dim_physics_params >= 0 and not (dim_physics_params > 0 and not exists(physics_prior))
+
         dim_embed = last(dim_hiddens)
-        self.to_state_pred = Linear(dim_embed, dim_state)
+        self.to_state_pred = Linear(dim_embed, dim_state) if (pred_residual_state or not exists(physics_prior)) else None
+        self.to_physics_pred = Linear(dim_embed, dim_physics_params) if dim_physics_params > 0 else None
         self.to_reward_pred = Linear(dim_embed, 1) if pred_reward else None
         self.to_terminal_pred = Linear(dim_embed, 1) if pred_terminal else None
         self.to_contact_pred = Linear(dim_embed, num_contacts) if num_contacts > 0 else None
+        self.has_neural_heads = any(exists(h) for h in (self.to_state_pred, self.to_physics_pred, self.to_reward_pred, self.to_terminal_pred, self.to_contact_pred))
 
         self.pred_reward = pred_reward
         self.pred_terminal = pred_terminal
         self.num_contacts = num_contacts
+        self.physics_reg_weight = float(physics_reg_weight)
+        self.has_physics_reg = physics_reg_weight > 0.
 
-        # zero init residual head -> starts as identity dynamics
+        # zero init residual & physics heads
 
-        if pred_residual_state:
+        if pred_residual_state and exists(self.to_state_pred):
             torch.nn.init.zeros_(self.to_state_pred.weight)
             torch.nn.init.zeros_(self.to_state_pred.bias)
+
+        if exists(self.to_physics_pred) and zero_init_physics_pred:
+            torch.nn.init.zeros_(self.to_physics_pred.weight)
+            torch.nn.init.zeros_(self.to_physics_pred.bias)
 
         if exists(self.to_terminal_pred):
             torch.nn.init.constant_(self.to_terminal_pred.bias, terminal_init_bias)
@@ -885,11 +1001,14 @@ class WorldModel(Module):
 
             step_jac_weight = (jac_weight * num_steps / step_weight) if (time_index == 0 and jac_weight > 0.) else 0.
 
+            step_state = inverse_state(state) if self.structured_input else state
+            step_next_state = inverse_state(next_state) if self.structured_input else next_state
+
             loss, pred, losses = self(
-                state,
+                step_state,
                 action,
                 sim_context,
-                next_state,
+                step_next_state,
                 next_terminal,
                 next_reward,
                 next_contact,
@@ -902,10 +1021,10 @@ class WorldModel(Module):
 
             total_loss = total_loss + step_weight * loss
 
-            all_preds.append(pred._replace(state = inverse_state(pred.state)))
+            all_preds.append(pred if self.structured_input else pred._replace(state = inverse_state(pred.state)))
             all_losses.append(Losses(*(t.mean() if exists(t) else None for t in losses)))
 
-            state = pred.state # feed prediction back in
+            state = flatten_state(pred.state, match = inverse_state) if self.structured_input else pred.state # feed prediction back in
 
         return reduce_explorative_loss(total_loss, k), all_preds, all_losses
 
@@ -947,7 +1066,9 @@ class WorldModel(Module):
 
         # world model is just a forward dynamics model f(s, a, [xi, z]) -> s'
 
-        norm_state = self.state_normalizer.normalize(state) if exists(self.state_normalizer) else state
+        normalize = self.state_normalizer.normalize if exists(self.state_normalizer) else identity
+        denormalize = self.state_normalizer.denormalize if exists(self.state_normalizer) else identity
+        norm_state = normalize(state)
 
         need_loss = exists(flat_next_state) or exists(next_terminal) or exists(next_reward) or exists(next_contacts)
         jac_weight = float(default(jacobian_reg_weight, self.jacobian_reg_weight))
@@ -956,14 +1077,28 @@ class WorldModel(Module):
         if apply_jac_reg and not norm_state.requires_grad:
             norm_state = norm_state.detach().requires_grad_(True)
 
-        embed = self.transition_mlp(compact(norm_state, action, sim_context, explorative_latent))
+        embed = self.transition_mlp(compact(norm_state, action, sim_context, explorative_latent)) if self.has_neural_heads else None
 
-        # whether predicting residual state or not
+        # physics prior - Xing et al. (2026)
 
-        pred_state = self.to_state_pred(embed)
+        physics_params = self.to_physics_pred(embed) if exists(self.to_physics_pred) else None
 
-        pred_norm_next_state = pred_state + norm_state if self.pred_residual_state else pred_state
-        pred_next_state = self.state_normalizer.denormalize(pred_norm_next_state) if exists(self.state_normalizer) else pred_norm_next_state
+        prior_next_state = None
+        if exists(self.physics_prior):
+            raw_state = denormalize(norm_state) if apply_jac_reg else state
+            prior_state = inverse_state(raw_state) if self.structured_input else raw_state
+            prior_args = (prior_state, action, physics_params) if exists(physics_params) else (prior_state, action)
+            prior_kwargs = dict(sim_context = sim_context) if exists(sim_context) else dict()
+            prior_next_state = flatten_state(self.physics_prior(*prior_args, **prior_kwargs), match = inverse_state)
+
+        if exists(self.to_state_pred):
+            pred_state = self.to_state_pred(embed)
+            base_norm_state = (normalize(prior_next_state) if exists(prior_next_state) else norm_state) if self.pred_residual_state else 0.
+            pred_norm_next_state = pred_state + base_norm_state
+            pred_next_state = denormalize(pred_norm_next_state)
+        else:
+            pred_next_state = prior_next_state
+            pred_norm_next_state = normalize(prior_next_state) if need_loss else None
 
         # maybe rewards
 
@@ -1001,9 +1136,12 @@ class WorldModel(Module):
         state_loss = reward_loss = terminal_loss = contact_loss = None
 
         if exists(flat_next_state):
-            target_norm_next_state = self.state_normalizer.normalize(flat_next_state) if exists(self.state_normalizer) else flat_next_state
+            target_norm_next_state = normalize(flat_next_state)
             state_loss = reduce(F.mse_loss(target_norm_next_state, pred_norm_next_state, reduction = 'none'), 'b d -> b', 'mean')
             total_loss = total_loss + state_loss * self.state_loss_weight
+
+        if exists(physics_params) and self.has_physics_reg:
+            total_loss = total_loss + reduce(physics_params.pow(2), 'b d -> b', 'mean') * self.physics_reg_weight
 
         if apply_jac_reg:
             jac_loss = state_jacobian_hinge_loss(pred_norm_next_state, norm_state, margin = self.jacobian_reg_margin)
@@ -1417,6 +1555,7 @@ class SuperMimic(Module):
 
         obs_noise = default(self.observation_noise_dict, self.observation_noise_scale)
         structured = getattr(actor, 'structured_input', False)
+        structured_wm = getattr(world_model, 'structured_input', False)
         is_latent_wm = hasattr(world_model, 'encode') and hasattr(world_model, 'forward_from_latent')
 
         if not structured and exists(explorative_latent):
@@ -1479,9 +1618,10 @@ class SuperMimic(Module):
                     pred = world_model.forward_from_latent(latent, action, sim_context, **wm_explorative_kwarg)
                     latent = pred.latent
                 else:
-                    pred = world_model(state, action, sim_context, **wm_explorative_kwarg)
+                    wm_state = inverse_state(state) if structured_wm else state
+                    pred = world_model(wm_state, action, sim_context, **wm_explorative_kwarg)
 
-                state = pred.state
+                state = flatten_state(pred.state, match = inverse_state) if structured_wm else pred.state
                 states.append(state)
                 actions.append(action)
                 rewards.append(pred.reward)

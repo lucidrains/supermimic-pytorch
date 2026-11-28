@@ -8,6 +8,7 @@ from torch_einops_utils import tree_map_tensor
 
 from supermimic_pytorch import (
     WorldModel,
+    LagrangianPrior,
     HumanoidActor,
     Critic,
     SuperMimic,
@@ -1071,3 +1072,142 @@ def test_world_model_rollout_decay_and_state_noise():
     _, preds_exp, _ = wm_exp.rollout(state, actions, next_states, next_terminals = next_terminals, next_rewards = next_rewards, explorative_latent_scale = 0.)
     s_bk = rearrange(preds_exp[0].state, '(b k) d -> b k d', k = 2)
     assert torch.allclose(s_bk[:, 0], s_bk[:, 1])
+
+def test_lagrangian_prior_and_custom_physics_prior():
+    # 1. DynaMimic-style LagrangianPrior inside WorldModel (pure physics-constrained, pred_residual_state = False)
+    dim_positions, dim_velocities, dim_action = 4, 4, 2
+    num_contacts, dim_contact_wrench = 2, 3
+    dt = 0.02
+
+    prior = LagrangianPrior(
+        dim_positions = dim_positions,
+        dim_velocities = dim_velocities,
+        num_contacts = num_contacts,
+        dim_contact_wrench = dim_contact_wrench,
+        pred_residual_force = True,
+        dt = dt,
+        damping = 0.,
+        mass_matrix_fn = lambda pos: repeat(torch.diag(torch.tensor([2., 2., 1., 1.])), 'i j -> b i j', b = pos.shape[0]),
+        bias_forces_fn = lambda pos, vel: 0.1 * vel,
+        # 4D per-contact jacobian (b, num_contacts, dim_contact_wrench, dim_velocities)
+        contact_jacobian_fn = lambda pos: torch.ones(pos.shape[0], num_contacts, dim_contact_wrench, dim_velocities)
+    )
+
+    wm = WorldModel(
+        dim_state = dim_positions + dim_velocities + 2, # extra 2 dims preserved
+        dim_action = dim_action,
+        dim_sim_context = 3,
+        dim_hiddens = (16,),
+        pred_residual_state = False,
+        pred_terminal = False,
+        physics_prior = prior,
+        physics_reg_weight = 0.01,
+        jacobian_reg_weight = 0.05,
+        state_normalizer = True
+    )
+    assert wm.to_state_pred is None
+    assert wm.to_physics_pred.out_features == num_contacts * dim_contact_wrench + dim_velocities
+
+    state = torch.randn(4, dim_positions + dim_velocities + 2, requires_grad = True)
+    action = torch.randn(4, dim_action, requires_grad = True)
+    sim_context = torch.randn(4, 3)
+
+    # at init (zero-init wrenches & residual force), output matches exact analytical Lagrangian step
+    pred = wm(state, action, sim_context)
+    expected = prior(state, action, sim_context = sim_context)
+    assert torch.allclose(pred.state, expected, atol = 1e-5)
+
+    # rollout & training update (including jacobian reg through physics prior)
+    actions = torch.randn(4, 3, dim_action)
+    next_states = torch.randn(4, 3, dim_positions + dim_velocities + 2)
+    loss, _, _ = wm.rollout(state.detach(), actions, next_states, sim_context)
+    loss.backward()
+    assert wm.to_physics_pred.weight.grad.abs().sum() > 0.
+
+    # differentiable policy rollout inside SuperMimic
+    actor = MLP(dim_positions + dim_velocities + 2, 16, dim_action)
+    mimic = SuperMimic(actor = actor, world_model = wm, reward_fn = lambda s, ref, **kw: -s.pow(2).mean(dim = -1))
+    rollout = mimic(state.detach(), sim_context = sim_context, num_rollout_timesteps = 3)
+    actor_loss = mimic.actor_loss(rollout.rewards)
+    actor_loss.backward()
+    assert has_nonzero_grads(actor)
+
+    # 2. Hybrid physics prior + zero-init state residual (pred_residual_state = True)
+    wm_hybrid = WorldModel(
+        dim_state = dim_positions + dim_velocities + 2,
+        dim_action = dim_action,
+        dim_sim_context = 0,
+        dim_hiddens = (16,),
+        pred_residual_state = True,
+        pred_terminal = False,
+        physics_prior = prior
+    )
+    assert wm_hybrid.to_state_pred is not None
+    assert torch.allclose(wm_hybrid(state, action).state, expected, atol = 1e-5)
+
+    # 3. Arbitrary custom physics prior (pure callable, no physics_params) + structured dict state across forward, rollout & SuperMimic
+    class DictKinematicPrior(nn.Module):
+        structured_input = True
+        def forward(self, s, a, sim_context = None):
+            return dict(pos = s['pos'] + 0.05 * s['vel'], vel = s['vel'] + 0.05 * a)
+
+    wm_dict = WorldModel(
+        dim_state = 4,
+        dim_action = 2,
+        dim_sim_context = 0,
+        dim_hiddens = (16,),
+        pred_residual_state = True,
+        pred_terminal = False,
+        physics_prior = DictKinematicPrior()
+    )
+    s_dict = dict(pos = torch.randn(3, 2), vel = torch.randn(3, 2))
+    a_dict = torch.randn(3, 2)
+    out = wm_dict(s_dict, a_dict)
+    assert torch.allclose(out.state['pos'], s_dict['pos'] + 0.05 * s_dict['vel'], atol = 1e-5)
+    assert torch.allclose(out.state['vel'], s_dict['vel'] + 0.05 * a_dict, atol = 1e-5)
+
+    next_s_dict = dict(pos = torch.randn(3, 3, 2), vel = torch.randn(3, 3, 2))
+    dict_loss, dict_preds, _ = wm_dict.rollout(s_dict, torch.randn(3, 3, 2), next_s_dict)
+    assert isinstance(dict_preds[-1].state, dict) and dict_preds[-1].state['pos'].shape == (3, 2)
+    dict_loss.backward()
+    assert has_nonzero_grads(wm_dict)
+
+    dict_actor = MLP(4, 16, 2)
+    dict_mimic = SuperMimic(actor = dict_actor, world_model = wm_dict, reward_fn = lambda s, ref, **kw: -s['pos'].pow(2).mean(dim = -1))
+    dict_rollout = dict_mimic(s_dict, num_rollout_timesteps = 3)
+    assert isinstance(dict_rollout.states, dict) and dict_rollout.states['pos'].shape == (3, 4, 2)
+    dict_mimic.actor_loss(dict_rollout.rewards).backward()
+    assert has_nonzero_grads(dict_actor)
+
+    # 4. Physics verification: learning unmodeled spring force via residual_force (identity mass fast path)
+    k_true, dt_sim = 10., 0.02
+    osc_prior = LagrangianPrior(dim_positions = 1, pred_residual_force = True, dt = dt_sim, damping = 0.)
+
+    s = torch.tensor([[1., 0.]] * 8)
+    acts = torch.zeros(8, 20, 1)
+    traj = []
+    pos, vel = s[:, :1], s[:, 1:]
+    for t in range(20):
+        vel = vel + dt_sim * (-k_true * pos + acts[:, t])
+        pos = pos + dt_sim * vel
+        traj.append(torch.cat((pos, vel), dim = -1))
+    next_traj = torch.stack(traj, dim = 1)
+
+    wm_osc = WorldModel(
+        dim_state = 2,
+        dim_action = 1,
+        dim_sim_context = 0,
+        dim_hiddens = (32, 32),
+        pred_residual_state = False,
+        pred_terminal = False,
+        physics_prior = osc_prior
+    )
+    opt = torch.optim.Adam(wm_osc.parameters(), lr = 1e-2)
+    with torch.no_grad():
+        init_loss, _, _ = wm_osc.rollout(s, acts, next_traj)
+    for _ in range(40):
+        opt.zero_grad()
+        loss, _, _ = wm_osc.rollout(s, acts, next_traj)
+        loss.backward()
+        opt.step()
+    assert loss.item() < init_loss.item() * 0.1
