@@ -344,7 +344,9 @@ class AdversarialSuperMimic(Module):
         sim_context: Tensor | None = None,
         next_terminals: Tensor | None = None,
         next_rewards: Tensor | None = None,
+        next_contacts: Tensor | None = None,
         *,
+        contact_mask: Tensor | None = None,
         dynamics_cond: State | None = None,
         world_model_adv_weight: float | None = None
     ) -> WorldModelRollout:
@@ -352,7 +354,9 @@ class AdversarialSuperMimic(Module):
             state, actions, next_states,
             sim_context = sim_context,
             next_terminals = next_terminals,
-            next_rewards = next_rewards
+            next_rewards = next_rewards,
+            next_contacts = next_contacts,
+            contact_mask = contact_mask
         )
 
         real_states = prepend_state(state, next_states)
@@ -411,7 +415,7 @@ class AdversarialSuperMimic(Module):
             terms.append(pessimism_weight * realism_rewards)
 
         total_rewards = sum(terms[1:], terms[0]) if terms else task_rewards
-        return AdversarialRollout(*rollout[:3], total_rewards, rollout.uncertainties, task_rewards, motion_rewards, realism_rewards)
+        return AdversarialRollout(*rollout[:3], total_rewards, rollout.uncertainties, rollout.contacts, task_rewards, motion_rewards, realism_rewards)
 
     # AMP critic loss: unpaired reference mocap vs. policy rollout
 

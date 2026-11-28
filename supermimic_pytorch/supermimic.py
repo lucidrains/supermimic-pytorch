@@ -488,6 +488,13 @@ def state_jacobian_hinge_loss(
 
     return (sq_sum / num_probes - margin).clamp(min = 0.)
 
+# auxiliary contact loss (binary or soft-duty BCE, optional bool/weight mask)
+
+def calc_contact_loss(pred_logits: Tensor, targets: Tensor, mask: Tensor | None = None) -> Tensor:
+    targets = pad_right_ndim_to(targets, 2)
+    assert targets.shape == pred_logits.shape
+    return masked_mean(binary_cross_entropy_with_logits(pred_logits, targets, reduction = 'none'), mask, dim = -1)
+
 # per-rollout median gradient clipping - Dang & Edelkamp (2026)
 
 def median_clip_rollout_losses(
@@ -692,10 +699,10 @@ class Critic(Module):
 
 # world model
 
-Predictions = namedtuple('Predictions', ('state', 'terminal', 'reward'))
-EnsemblePredictions = namedtuple('EnsemblePredictions', ('state', 'terminal', 'reward', 'state_std', 'reward_std', 'epistemic_uncertainty'))
+Predictions = namedtuple('Predictions', ('state', 'terminal', 'reward', 'contacts'), defaults = (None,))
+EnsemblePredictions = namedtuple('EnsemblePredictions', ('state', 'terminal', 'reward', 'state_std', 'reward_std', 'epistemic_uncertainty', 'contacts'), defaults = (None,))
 
-Losses = namedtuple('Losses', ('state', 'terminal', 'reward'))
+Losses = namedtuple('Losses', ('state', 'terminal', 'reward', 'contact'), defaults = (None,))
 
 class WorldModel(Module):
     def __init__(
@@ -711,10 +718,12 @@ class WorldModel(Module):
         pred_residual_state = True,
         pred_terminal = True,
         pred_reward = False,
+        num_contacts: int = 0,
         terminal_init_bias = -4.,
         state_loss_weight = 1.,
         reward_loss_weight = 1.,
         terminal_loss_weight = 1.,
+        contact_loss_weight: float = 0.1,
         rollout_loss_decay: float = 1.,
         state_noise_scale: float = 0.,
         jacobian_reg_weight: float = 0.,
@@ -727,6 +736,7 @@ class WorldModel(Module):
     ):
         super().__init__()
         assert len(dim_hiddens) > 0
+        assert num_contacts >= 0 and contact_loss_weight >= 0.
         assert 0. < rollout_loss_decay <= 1., '`rollout_loss_decay` must be in (0, 1]'
         assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
         assert jacobian_reg_weight >= 0. and jacobian_reg_margin >= 0.
@@ -761,9 +771,11 @@ class WorldModel(Module):
         self.to_state_pred = Linear(dim_embed, dim_state)
         self.to_reward_pred = Linear(dim_embed, 1) if pred_reward else None
         self.to_terminal_pred = Linear(dim_embed, 1) if pred_terminal else None
+        self.to_contact_pred = Linear(dim_embed, num_contacts) if num_contacts > 0 else None
 
         self.pred_reward = pred_reward
         self.pred_terminal = pred_terminal
+        self.num_contacts = num_contacts
 
         # zero init residual head -> starts as identity dynamics
 
@@ -782,6 +794,7 @@ class WorldModel(Module):
         self.state_loss_weight = state_loss_weight
         self.reward_loss_weight = reward_loss_weight
         self.terminal_loss_weight = terminal_loss_weight
+        self.contact_loss_weight = float(contact_loss_weight)
         self.rollout_loss_decay = float(rollout_loss_decay)
         self.state_noise_scale = float(state_noise_scale)
         self.jacobian_reg_weight = float(jacobian_reg_weight)
@@ -795,7 +808,9 @@ class WorldModel(Module):
         sim_context: Tensor | None = None,       # (b dim_sim_context)
         next_terminals: Tensor | None = None,    # (b time ...)
         next_rewards: Tensor | None = None,      # (b time ...)
+        next_contacts: Tensor | None = None,     # (b time num_contacts)
         *,
+        contact_mask: Tensor | None = None,      # (b,), (b time), or (b time num_contacts)
         num_explorative_rollouts: int | None = None,
         explorative_latent_scale: float | None = None,
         rollout_loss_decay: float | None = None,
@@ -828,8 +843,11 @@ class WorldModel(Module):
         if self.training:
             state = add_state_noise(state, noise_scale, self.state_normalizer)
 
-        state, actions, next_states, sim_context, next_terminals, next_rewards = repeat_batch(
-            (state, actions, next_states, sim_context, next_terminals, next_rewards),
+        assert not exists(next_contacts) or (next_contacts.ndim in (2, 3) and size(next_contacts, 'b [t] ...') == num_steps)
+        assert not exists(contact_mask) or (contact_mask.ndim in (1, 2, 3) and (contact_mask.ndim == 1 or size(contact_mask, 'b [t] ...') == num_steps))
+
+        state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask = repeat_batch(
+            (state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask),
             k
         )
 
@@ -858,13 +876,10 @@ class WorldModel(Module):
             action = actions[:, time_index]
             next_state = next_states[:, time_index]
 
-            next_terminal = next_reward = None
-
-            if exists(next_terminals):
-                next_terminal = next_terminals[:, time_index]
-
-            if exists(next_rewards):
-                next_reward = next_rewards[:, time_index]
+            next_terminal = next_terminals[:, time_index] if exists(next_terminals) else None
+            next_reward = next_rewards[:, time_index] if exists(next_rewards) else None
+            next_contact = next_contacts[:, time_index] if exists(next_contacts) else None
+            step_contact_mask = (contact_mask if contact_mask.ndim == 1 else contact_mask[:, time_index]) if exists(contact_mask) else None
 
             # scale step-0 jacobian reg by (num_steps / step_weight) so (wm_loss / num_steps) has exact weight `jac_weight`
 
@@ -877,6 +892,8 @@ class WorldModel(Module):
                 next_state,
                 next_terminal,
                 next_reward,
+                next_contact,
+                contact_mask = step_contact_mask,
                 explorative_latent = explorative_latent,
                 jacobian_reg_weight = step_jac_weight,
                 reduce_loss = False,
@@ -900,7 +917,9 @@ class WorldModel(Module):
         next_state: State | None = None,
         next_terminal: Tensor | None = None,
         next_reward: Tensor | None = None,
+        next_contacts: Tensor | None = None,    # (b num_contacts)
         *,
+        contact_mask: Tensor | None = None,     # (b,) or (b num_contacts)
         explorative_latent: Tensor | None = None,
         jacobian_reg_weight: float | None = None,
         reduce_loss: bool = True,
@@ -930,7 +949,7 @@ class WorldModel(Module):
 
         norm_state = self.state_normalizer.normalize(state) if exists(self.state_normalizer) else state
 
-        need_loss = exists(flat_next_state) or exists(next_terminal) or exists(next_reward)
+        need_loss = exists(flat_next_state) or exists(next_terminal) or exists(next_reward) or exists(next_contacts)
         jac_weight = float(default(jacobian_reg_weight, self.jacobian_reg_weight))
         apply_jac_reg = need_loss and self.training and torch.is_grad_enabled() and jac_weight > 0.
 
@@ -961,9 +980,17 @@ class WorldModel(Module):
             pred_terminal_logit = rearrange(self.to_terminal_pred(embed), '... 1 -> ...')
             pred_terminal = pred_terminal_logit.sigmoid()
 
+        # maybe contacts
+
+        pred_contact_logits = pred_contacts = None
+
+        if exists(self.to_contact_pred):
+            pred_contact_logits = self.to_contact_pred(embed)
+            pred_contacts = pred_contact_logits.sigmoid()
+
         # outputs
 
-        pred = Predictions(inverse_state(pred_next_state), pred_terminal, pred_reward)
+        pred = Predictions(inverse_state(pred_next_state), pred_terminal, pred_reward, pred_contacts)
 
         # maybe loss
 
@@ -971,7 +998,7 @@ class WorldModel(Module):
             return pred
 
         total_loss = state.new_zeros(size(state, '[b] d'))
-        state_loss = reward_loss = terminal_loss = None
+        state_loss = reward_loss = terminal_loss = contact_loss = None
 
         if exists(flat_next_state):
             target_norm_next_state = self.state_normalizer.normalize(flat_next_state) if exists(self.state_normalizer) else flat_next_state
@@ -992,7 +1019,12 @@ class WorldModel(Module):
             terminal_loss = binary_cross_entropy_with_logits(pred_terminal_logit, next_terminal, reduction = 'none')
             total_loss = total_loss + terminal_loss * self.terminal_loss_weight
 
-        losses = Losses(state_loss, terminal_loss, reward_loss)
+        if exists(next_contacts):
+            assert exists(pred_contact_logits)
+            contact_loss = calc_contact_loss(pred_contact_logits, next_contacts, mask = contact_mask)
+            total_loss = total_loss + contact_loss * self.contact_loss_weight
+
+        losses = Losses(state_loss, terminal_loss, reward_loss, contact_loss)
 
         if reduce_loss:
             total_loss = total_loss.mean()
@@ -1002,7 +1034,7 @@ class WorldModel(Module):
 
 # main class
 
-Rollout = namedtuple('Rollout', ('states', 'actions', 'terminals', 'rewards', 'uncertainties'), defaults = (None,))
+Rollout = namedtuple('Rollout', ('states', 'actions', 'terminals', 'rewards', 'uncertainties', 'contacts'), defaults = (None, None))
 
 class SuperMimic(Module):
     def __init__(
@@ -1378,7 +1410,7 @@ class SuperMimic(Module):
 
         # rollout actor within frozen world model
 
-        states, actions, rewards, terminals, uncertainties = [state], [], [], [], []
+        states, actions, rewards, terminals, uncertainties, contacts = [state], [], [], [], [], []
 
         probe_actions = torch.is_grad_enabled() and self.should_median_grad_clip(num_rollout_timesteps, use_median_grad_clip)
         action_probe = None
@@ -1454,12 +1486,14 @@ class SuperMimic(Module):
                 actions.append(action)
                 rewards.append(pred.reward)
                 terminals.append(pred.terminal)
+                contacts.append(pred.contacts)
                 if isinstance(pred, EnsemblePredictions):
                     uncertainties.append(pred.epistemic_uncertainty)
 
         states = inverse_state(rearrange(states, 't b ... -> b t ...'))
         actions = rearrange(actions, 't b ... -> b t ...')
         uncertainties = rearrange(uncertainties, 't b -> b t') if uncertainties and exists(uncertainties[0]) else None
+        contacts = rearrange(contacts, 't b c -> b t c') if contacts and exists(contacts[0]) else None
 
         if exists(self.reward_fn) or exists(self.termination_fn):
             next_states = tree_map_tensor(lambda x: x[:, 1:], states)
@@ -1483,4 +1517,4 @@ class SuperMimic(Module):
 
         self._action_probe = action_probe
 
-        return Rollout(states, actions, terminals, rewards, uncertainties)
+        return Rollout(states, actions, terminals, rewards, uncertainties, contacts)

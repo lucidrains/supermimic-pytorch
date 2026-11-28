@@ -70,6 +70,7 @@ class WorldModelEnsemble(Module):
         self.num_discrete_actions = first.num_discrete_actions
         self.has_discrete_actions = first.has_discrete_actions
         self.dim_explorative_latent = first.dim_explorative_latent
+        self.num_contacts = first.num_contacts
 
     @torch.no_grad()
     def update_ema(self):
@@ -93,11 +94,13 @@ class WorldModelEnsemble(Module):
             mean_reward = stacked_rewards.mean(dim = 0)
             reward_std = ensemble_std(stacked_rewards, self.std_eps)
 
+        mean_contacts = torch.stack([p.contacts for p in preds], dim = 0).mean(dim = 0) if exists(preds[0].contacts) else None
+
         epistemic = self.state_uncertainty_weight * state_std
         if exists(reward_std) and self.reward_uncertainty_weight > 0.:
             epistemic = epistemic + self.reward_uncertainty_weight * reward_std
 
-        return EnsemblePredictions(mean_state, mean_terminal, mean_reward, state_std, reward_std, epistemic)
+        return EnsemblePredictions(mean_state, mean_terminal, mean_reward, state_std, reward_std, epistemic, mean_contacts)
 
     def rollout(
         self,
@@ -107,7 +110,9 @@ class WorldModelEnsemble(Module):
         sim_context: Tensor | None = None,
         next_terminals: Tensor | None = None,
         next_rewards: Tensor | None = None,
+        next_contacts: Tensor | None = None,
         *,
+        contact_mask: Tensor | None = None,
         bootstrap_resample: bool | None = None,
         **kwargs
     ):
@@ -117,9 +122,9 @@ class WorldModelEnsemble(Module):
         member_losses, member_preds, member_step_losses = [], [], []
 
         for member in self.members:
-            m_s, m_a, m_ns, m_ctx, m_nt, m_nr = maybe_bootstrap(
+            m_s, m_a, m_ns, m_ctx, m_nt, m_nr, m_nc, m_cm = maybe_bootstrap(
                 use_bootstrap, batch, device,
-                state, actions, next_states, sim_context, next_terminals, next_rewards
+                state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask
             )
 
             loss, preds, losses = member.rollout(
@@ -127,6 +132,8 @@ class WorldModelEnsemble(Module):
                 sim_context = m_ctx,
                 next_terminals = m_nt,
                 next_rewards = m_nr,
+                next_contacts = m_nc,
+                contact_mask = m_cm,
                 **kwargs
             )
             member_losses.append(loss)
@@ -145,12 +152,14 @@ class WorldModelEnsemble(Module):
         next_state: State | None = None,
         next_terminal: Tensor | None = None,
         next_reward: Tensor | None = None,
+        next_contacts: Tensor | None = None,
         *,
+        contact_mask: Tensor | None = None,
         rollout_mode: Literal['mean', 'random'] | None = None,
         bootstrap_resample: bool | None = None,
         **kwargs
     ):
-        need_loss = exists(next_state) or exists(next_terminal) or exists(next_reward)
+        need_loss = exists(next_state) or exists(next_terminal) or exists(next_reward) or exists(next_contacts)
 
         if need_loss:
             use_bootstrap = default(bootstrap_resample, self.bootstrap_resample) and self.training
@@ -159,11 +168,15 @@ class WorldModelEnsemble(Module):
             member_losses, preds, losses_list = [], [], []
 
             for member in self.members:
-                m_s, m_a, m_ctx, m_ns, m_nt, m_nr = maybe_bootstrap(
+                m_s, m_a, m_ctx, m_ns, m_nt, m_nr, m_nc, m_cm = maybe_bootstrap(
                     use_bootstrap, batch, device,
-                    state, action, sim_context, next_state, next_terminal, next_reward
+                    state, action, sim_context, next_state, next_terminal, next_reward, next_contacts, contact_mask
                 )
-                loss, pred, losses = member(m_s, m_a, m_ctx, m_ns, m_nt, m_nr, **kwargs)
+                loss, pred, losses = member(
+                    m_s, m_a, m_ctx, m_ns, m_nt, m_nr, m_nc,
+                    contact_mask = m_cm,
+                    **kwargs
+                )
                 member_losses.append(loss)
                 preds.append(pred)
                 losses_list.append(losses)
@@ -178,6 +191,6 @@ class WorldModelEnsemble(Module):
         if mode == 'random' and torch.is_grad_enabled():
             idx = int(torch.randint(0, self.num_members, ()).item())
             pred = self.members[idx](state, action, sim_context, **kwargs)
-            return EnsemblePredictions(pred.state, pred.terminal, pred.reward, None, None, None)
+            return EnsemblePredictions(pred.state, pred.terminal, pred.reward, None, None, None, pred.contacts)
 
         return self.aggregate_predictions([member(state, action, sim_context, **kwargs) for member in self.members])

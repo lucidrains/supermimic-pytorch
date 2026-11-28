@@ -19,6 +19,7 @@ from supermimic_pytorch.supermimic import (
     State,
     add_state_noise,
     batch_size_of,
+    calc_contact_loss,
     default,
     flatten_state,
     flatten_state_with_inverse,
@@ -51,9 +52,9 @@ def compact(*arr):
 
 # predictions
 
-Predictions = namedtuple('Predictions', ('state', 'latent', 'terminal', 'reward'))
+Predictions = namedtuple('Predictions', ('state', 'latent', 'terminal', 'reward', 'contacts'), defaults = (None,))
 
-Losses = namedtuple('Losses', ('state', 'latent', 'recon', 'terminal', 'reward'))
+Losses = namedtuple('Losses', ('state', 'latent', 'recon', 'terminal', 'reward', 'contact'), defaults = (None,))
 
 # latent world model
 
@@ -73,12 +74,14 @@ class LatentWorldModel(Module):
         pred_residual_latent = True,
         pred_terminal = True,
         pred_reward = False,
+        num_contacts: int = 0,
         terminal_init_bias = -4.,
         state_loss_weight = 1.,
         latent_loss_weight = 1.,
         recon_loss_weight = 1.,
         reward_loss_weight = 1.,
         terminal_loss_weight = 1.,
+        contact_loss_weight: float = 0.1,
         rollout_loss_decay: float = 1.,
         state_noise_scale: float = 0.,
         jacobian_reg_weight: float = 0.,
@@ -93,6 +96,7 @@ class LatentWorldModel(Module):
     ):
         super().__init__()
         assert len(dim_hiddens) > 0
+        assert num_contacts >= 0 and contact_loss_weight >= 0.
         assert 0. < rollout_loss_decay <= 1., '`rollout_loss_decay` must be in (0, 1]'
         assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
         assert jacobian_reg_weight >= 0. and jacobian_reg_margin >= 0.
@@ -151,9 +155,11 @@ class LatentWorldModel(Module):
         self.to_latent_pred = Linear(dim_embed, dim_latent)
         self.to_reward_pred = Linear(dim_embed, 1) if pred_reward else None
         self.to_terminal_pred = Linear(dim_embed, 1) if pred_terminal else None
+        self.to_contact_pred = Linear(dim_embed, num_contacts) if num_contacts > 0 else None
 
         self.pred_reward = pred_reward
         self.pred_terminal = pred_terminal
+        self.num_contacts = num_contacts
 
         # zero init residual head -> starts as identity dynamics in latent space
 
@@ -174,6 +180,7 @@ class LatentWorldModel(Module):
         self.recon_loss_weight = recon_loss_weight
         self.reward_loss_weight = reward_loss_weight
         self.terminal_loss_weight = terminal_loss_weight
+        self.contact_loss_weight = float(contact_loss_weight)
         self.rollout_loss_decay = float(rollout_loss_decay)
         self.state_noise_scale = float(state_noise_scale)
         self.jacobian_reg_weight = float(jacobian_reg_weight)
@@ -229,7 +236,9 @@ class LatentWorldModel(Module):
         sim_context: Tensor | None = None,       # (b dim_sim_context)
         next_terminals: Tensor | None = None,    # (b time ...)
         next_rewards: Tensor | None = None,      # (b time ...)
+        next_contacts: Tensor | None = None,     # (b time num_contacts)
         *,
+        contact_mask: Tensor | None = None,      # (b,), (b time), or (b time num_contacts)
         num_explorative_rollouts: int | None = None,
         explorative_latent_scale: float | None = None,
         rollout_loss_decay: float | None = None,
@@ -260,8 +269,11 @@ class LatentWorldModel(Module):
         if self.training:
             state = add_state_noise(state, noise_scale, self.state_normalizer)
 
-        state, actions, next_states, sim_context, next_terminals, next_rewards = repeat_batch(
-            (state, actions, next_states, sim_context, next_terminals, next_rewards),
+        assert not exists(next_contacts) or (next_contacts.ndim in (2, 3) and size(next_contacts, 'b [t] ...') == num_steps)
+        assert not exists(contact_mask) or (contact_mask.ndim in (1, 2, 3) and (contact_mask.ndim == 1 or size(contact_mask, 'b [t] ...') == num_steps))
+
+        state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask = repeat_batch(
+            (state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask),
             k
         )
 
@@ -292,13 +304,10 @@ class LatentWorldModel(Module):
             action = actions[:, time_index]
             next_state = next_states[:, time_index]
 
-            next_terminal = next_reward = None
-
-            if exists(next_terminals):
-                next_terminal = next_terminals[:, time_index]
-
-            if exists(next_rewards):
-                next_reward = next_rewards[:, time_index]
+            next_terminal = next_terminals[:, time_index] if exists(next_terminals) else None
+            next_reward = next_rewards[:, time_index] if exists(next_rewards) else None
+            next_contact = next_contacts[:, time_index] if exists(next_contacts) else None
+            step_contact_mask = (contact_mask if contact_mask.ndim == 1 else contact_mask[:, time_index]) if exists(contact_mask) else None
 
             step_jac_weight = (jac_weight * num_steps / step_weight) if (time_index == 0 and jac_weight > 0.) else 0.
 
@@ -309,6 +318,8 @@ class LatentWorldModel(Module):
                 next_state,
                 next_terminal,
                 next_reward,
+                next_contacts = next_contact,
+                contact_mask = step_contact_mask,
                 explorative_latent = explorative_latent,
                 jacobian_reg_weight = step_jac_weight,
                 reduce_loss = False,
@@ -334,6 +345,8 @@ class LatentWorldModel(Module):
         next_reward: Tensor | None = None,
         inverse_state = None,
         *,
+        next_contacts: Tensor | None = None,
+        contact_mask: Tensor | None = None,
         explorative_latent: Tensor | None = None,
         jacobian_reg_weight: float | None = None,
         reduce_loss: bool = True,
@@ -347,7 +360,7 @@ class LatentWorldModel(Module):
 
         explorative_latent = resolve_explorative_latent(latent, explorative_latent, self.dim_explorative_latent)
 
-        need_loss = exists(next_state) or exists(next_terminal) or exists(next_reward)
+        need_loss = exists(next_state) or exists(next_terminal) or exists(next_reward) or exists(next_contacts)
         jac_weight = float(default(jacobian_reg_weight, self.jacobian_reg_weight))
         apply_jac_reg = need_loss and self.training and torch.is_grad_enabled() and jac_weight > 0.
 
@@ -389,11 +402,19 @@ class LatentWorldModel(Module):
             pred_terminal_logit = rearrange(self.to_terminal_pred(embed), '... 1 -> ...')
             pred_terminal = pred_terminal_logit.sigmoid()
 
+        # maybe contacts
+
+        pred_contact_logits = pred_contacts = None
+
+        if exists(self.to_contact_pred):
+            pred_contact_logits = self.to_contact_pred(embed)
+            pred_contacts = pred_contact_logits.sigmoid()
+
         reconstitute = inverse_state or inverse_next_state or identity
 
         # outputs
 
-        pred = Predictions(reconstitute(pred_next_state), pred_latent, pred_terminal, pred_reward)
+        pred = Predictions(reconstitute(pred_next_state), pred_latent, pred_terminal, pred_reward, pred_contacts)
 
         # maybe loss
 
@@ -401,7 +422,7 @@ class LatentWorldModel(Module):
             return pred
 
         total_loss = latent.new_zeros(size(latent, '[b] d'))
-        state_loss = latent_loss = recon_loss = terminal_loss = reward_loss = None
+        state_loss = latent_loss = recon_loss = terminal_loss = reward_loss = contact_loss = None
 
         if exists(next_state):
             target_norm_next_state = self.state_normalizer.normalize(next_state) if exists(self.state_normalizer) else next_state
@@ -432,7 +453,12 @@ class LatentWorldModel(Module):
             terminal_loss = binary_cross_entropy_with_logits(pred_terminal_logit, next_terminal, reduction = 'none')
             total_loss = total_loss + terminal_loss * self.terminal_loss_weight
 
-        losses = Losses(state_loss, latent_loss, recon_loss, terminal_loss, reward_loss)
+        if exists(next_contacts):
+            assert exists(pred_contact_logits)
+            contact_loss = calc_contact_loss(pred_contact_logits, next_contacts, mask = contact_mask)
+            total_loss = total_loss + contact_loss * self.contact_loss_weight
+
+        losses = Losses(state_loss, latent_loss, recon_loss, terminal_loss, reward_loss, contact_loss)
 
         if reduce_loss:
             total_loss = total_loss.mean()
@@ -448,7 +474,9 @@ class LatentWorldModel(Module):
         next_state: State | None = None,
         next_terminal: Tensor | None = None,
         next_reward: Tensor | None = None,
+        next_contacts: Tensor | None = None,
         *,
+        contact_mask: Tensor | None = None,
         explorative_latent: Tensor | None = None,
         jacobian_reg_weight: float | None = None,
         reduce_loss: bool = True,
@@ -473,6 +501,8 @@ class LatentWorldModel(Module):
             next_terminal,
             next_reward,
             inverse_state = inverse_state,
+            next_contacts = next_contacts,
+            contact_mask = contact_mask,
             explorative_latent = explorative_latent,
             jacobian_reg_weight = jacobian_reg_weight,
             reduce_loss = reduce_loss,
