@@ -348,7 +348,8 @@ class AdversarialSuperMimic(Module):
         *,
         contact_mask: Tensor | None = None,
         dynamics_cond: State | None = None,
-        world_model_adv_weight: float | None = None
+        world_model_adv_weight: float | None = None,
+        **rollout_kwargs
     ) -> WorldModelRollout:
         wm_loss, preds, losses = self.supermimic.world_model.rollout(
             state, actions, next_states,
@@ -356,7 +357,8 @@ class AdversarialSuperMimic(Module):
             next_terminals = next_terminals,
             next_rewards = next_rewards,
             next_contacts = next_contacts,
-            contact_mask = contact_mask
+            contact_mask = contact_mask,
+            **rollout_kwargs
         )
 
         real_states = prepend_state(state, next_states)

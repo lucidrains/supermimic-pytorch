@@ -7,7 +7,7 @@ from x_mlps_pytorch import MLP
 from torch_einops_utils import tree_map_tensor
 
 from supermimic_pytorch.latent_world_model import LatentWorldModel
-from supermimic_pytorch.supermimic import SuperMimic, flatten_state
+from supermimic_pytorch.supermimic import Actor, SuperMimic, flatten_state
 
 def exists(v):
     return v is not None
@@ -15,7 +15,9 @@ def exists(v):
 def has_grads(module):
     return any(exists(p.grad) for p in module.parameters())
 
-def test_latent_world_model():
+@pytest.mark.parametrize('world_model_gru', (False, True))
+@pytest.mark.parametrize('policy_gru', (False, True))
+def test_latent_world_model(world_model_gru, policy_gru):
     state_encoder = nn.Sequential(
         MLP(71, 16, 8),
         nn.Tanh()
@@ -26,7 +28,8 @@ def test_latent_world_model():
         state_decoder = MLP(8, 16, 71),
         dim_latent = 8,
         dim_hiddens = (16,),
-        pred_reward = True
+        pred_reward = True,
+        use_gru = world_model_gru
     )
 
     state = torch.randn(3, 71)
@@ -81,7 +84,7 @@ def test_latent_world_model():
 
     world_model.zero_grad()
 
-    actor = MLP(71, 16, 29, activation = nn.GELU())
+    actor = Actor(71, 16, 29, activation = nn.GELU(), use_gru = policy_gru)
     supermimic = SuperMimic(actor = actor, world_model = world_model)
 
     initial_state = torch.randn(2, 71)

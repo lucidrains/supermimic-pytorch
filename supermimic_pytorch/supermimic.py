@@ -1,11 +1,12 @@
 from __future__ import annotations
+from contextlib import nullcontext
 from math import ceil
 from collections import namedtuple
 from typing import Callable, Literal
 
 import torch
 from torch import Tensor, as_tensor, autograd, cat, is_tensor
-from torch.nn import Module, Parameter, Linear, Sequential, Tanh, GELU, Identity
+from torch.nn import Module, Parameter, Linear, Sequential, Tanh, GELU, Identity, GRUCell, RMSNorm
 import torch.nn.functional as F
 from torch.utils._pytree import tree_map, tree_leaves
 
@@ -524,6 +525,55 @@ def median_clip_rollout_losses(
 
 # actor
 
+class Actor(Module):
+    def __init__(
+        self,
+        dim_in: int,
+        *dims: int,
+        activation: Module = GELU(),
+        normed_mlp: bool = False,
+        use_gru: Module | bool = False,
+        gru_residual: bool = True
+    ):
+        super().__init__()
+        assert len(dims) >= 1
+        *dim_hiddens, dim_out = dims
+        assert not use_gru or len(dim_hiddens) >= 1, '`use_gru` requires at least one hidden dim'
+
+        mlp_klass = NormedMLP if normed_mlp else MLP
+        self.gru = resolve_gru(use_gru, last(dim_hiddens), residual = gru_residual) if use_gru else None
+        self.has_gru = exists(self.gru)
+
+        net_dims = dim_hiddens if self.has_gru else dims
+        self.net = mlp_klass(dim_in, *net_dims, activation = activation, activate_last = self.has_gru)
+        self.to_out = Linear(last(dim_hiddens), dim_out) if self.has_gru else None
+
+    def init_hidden(self, batch_size: int, *, device = None, dtype = None) -> Tensor | None:
+        return self.gru.init_hidden(batch_size, device = device, dtype = dtype) if self.has_gru else None
+
+    def reset_hidden(self, hidden: Tensor | None, done: Tensor) -> Tensor | None:
+        return self.gru.reset_hidden(hidden, done) if self.has_gru else None
+
+    def forward(
+        self,
+        x,
+        *,
+        hidden: Tensor | None = None,
+        reset: Tensor | None = None,
+        mask: Tensor | None = None,
+        return_hidden: bool = False
+    ):
+        out = self.net(x)
+        next_hidden = None
+
+        if self.has_gru:
+            out, next_hidden = self.gru(out, hidden, reset = reset, mask = mask)
+            out = self.to_out(out)
+        else:
+            assert not exists(hidden), '`hidden` passed to a non-recurrent actor'
+
+        return (out, next_hidden) if return_hidden else out
+
 class HumanoidActor(Module):
     """unitree humanoid actor"""
 
@@ -543,7 +593,9 @@ class HumanoidActor(Module):
         dim_explorative_latent = 0,
         dim_hiddens = (2048, 1024, 512, 256),
         dim_velocity_hiddens = (256, 256),
-        activation = GELU()
+        activation = GELU(),
+        use_gru: Module | bool = False,
+        gru_residual: bool = True
     ):
         super().__init__()
         assert dim_explorative_latent >= 0
@@ -561,13 +613,26 @@ class HumanoidActor(Module):
             Tanh()
         )
 
+        assert not use_gru or len(dim_hiddens) >= 1, '`use_gru` requires at least one hidden dim'
+
+        self.gru = resolve_gru(use_gru, last(dim_hiddens), residual = gru_residual) if use_gru else None
+        self.has_gru = exists(self.gru)
+
+        net_dims = dim_hiddens if self.has_gru else (*dim_hiddens, dim_action)
         self.net = MimoMLP(
             dim_latent + dim_obs_history + dim_explorative_latent,
-            *dim_hiddens,
-            dim_action,
+            *net_dims,
             inputs = (motion_encoder, velocity_encoder, Identity()),
-            activation = activation
+            activation = activation,
+            activate_last = self.has_gru
         )
+        self.to_action = Linear(last(dim_hiddens), dim_action) if self.has_gru else None
+
+    def init_hidden(self, batch_size: int, *, device = None, dtype = None) -> Tensor | None:
+        return self.gru.init_hidden(batch_size, device = device, dtype = dtype) if self.has_gru else None
+
+    def reset_hidden(self, hidden: Tensor | None, done: Tensor) -> Tensor | None:
+        return self.gru.reset_hidden(hidden, done) if self.has_gru else None
 
     def forward(
         self,
@@ -575,7 +640,12 @@ class HumanoidActor(Module):
         goal: State | None = None,                 # (... num_goal_frames dim_goal)
         command = None,                            # (... dim_command) normalized velocity command
         past_action: Tensor | None = None,         # (... num_action_frames dim_action)
-        explorative_latent: Tensor | None = None   # (... dim_explorative_latent)
+        explorative_latent: Tensor | None = None,  # (... dim_explorative_latent)
+        *,
+        hidden: Tensor | None = None,
+        reset: Tensor | None = None,
+        mask: Tensor | None = None,
+        return_hidden: bool = False
     ):
         is_motion = exists(goal)
         assert is_motion != exists(command), 'pass either goal or command'
@@ -599,7 +669,16 @@ class HumanoidActor(Module):
         # (motion goal, (velocity command, obs history), obs history [+ explorative latent])
 
         inputs = (goal, velocity_input, policy_obs)
-        return self.net(inputs, select_inputs = select_inputs)
+        out = self.net(inputs, select_inputs = select_inputs)
+
+        next_hidden = None
+        if self.has_gru:
+            out, next_hidden = self.gru(out, hidden, reset = reset, mask = mask)
+            out = self.to_action(out)
+        else:
+            assert not exists(hidden), '`hidden` passed to a non-recurrent actor'
+
+        return (out, next_hidden) if return_hidden else out
 
 # critic
 
@@ -795,6 +874,187 @@ class LagrangianPrior(Module):
 
         return safe_cat((next_positions, next_velocities, extra_state), dim = -1)
 
+# recurrent hidden memory (GRU along rollout)
+
+def ensure_seq(tree: State) -> State:
+    return tree_map_tensor(lambda t: rearrange(t, 'b d -> b 1 d') if t.ndim == 2 else t, tree)
+
+def format_action_seq(actions: Tensor, num_discrete_actions: tuple[int, ...], dtype: torch.dtype) -> Tensor:
+    if num_discrete_actions and not actions.is_floating_point():
+        if len(num_discrete_actions) == 1 and is_shape(actions, 'b t 1'):
+            actions = rearrange(actions, 'b t 1 -> b t')
+        actions = to_one_hot(actions, num_discrete_actions, dtype)
+    actions = ensure_seq(actions).to(dtype)
+    assert actions.ndim == 3
+    return actions
+
+class HiddenGRU(Module):
+    def __init__(
+        self,
+        dim: int,
+        dim_hidden: int | None = None,
+        *,
+        residual: bool = True,
+        pre_norm: bool | None = None
+    ):
+        super().__init__()
+        dim_hidden = default(dim_hidden, dim)
+        pre_norm = default(pre_norm, residual)
+
+        self.dim = dim
+        self.dim_hidden = dim_hidden
+        self.residual = residual
+        self.norm = RMSNorm(dim) if pre_norm else Identity()
+        self.cell = GRUCell(dim, dim_hidden)
+        self.to_out = Linear(dim_hidden, dim, bias = False) if dim_hidden != dim else Identity()
+
+    def init_hidden(self, batch_size: int, *, device = None, dtype = None) -> Tensor:
+        return torch.zeros((batch_size, self.dim_hidden), device = device, dtype = dtype)
+
+    def reset_hidden(self, hidden: Tensor | None, done: Tensor) -> Tensor | None:
+        if not exists(hidden):
+            return None
+        keep = ~done.to(device = hidden.device, dtype = torch.bool)
+        return einx.where('b, b ..., -> b ...', keep, hidden, 0.)
+
+    def forward(
+        self,
+        x: Tensor,                              # (b dim)
+        hidden: Tensor | None = None,           # (b dim_hidden)
+        *,
+        reset: Tensor | None = None,            # (b,) bool
+        mask: Tensor | None = None              # (b,) bool
+    ) -> tuple[Tensor, Tensor]:
+        batch = size(x, '[b] d')
+        assert_shape(x, 'b d', d = self.dim)
+        if exists(hidden):
+            assert_shape(hidden, 'b d', b = batch, d = self.dim_hidden)
+        if exists(reset):
+            hidden = self.reset_hidden(hidden, reset)
+
+        next_hidden = self.cell(self.norm(x), hidden)
+        gru_out = self.to_out(next_hidden)
+        out = (x + gru_out) if self.residual else gru_out
+
+        if exists(mask):
+            valid = mask.to(device = x.device, dtype = torch.bool)
+            next_hidden = einx.where('b, b d, b d -> b d', valid, next_hidden, hidden) if exists(hidden) else einx.where('b, b d, -> b d', valid, next_hidden, 0.)
+            out = einx.where('b, b d, b d -> b d', valid, out, x)
+
+        return out, next_hidden
+
+    def scan(
+        self,
+        x: Tensor,                              # (b t dim)
+        hidden: Tensor | None = None,
+        *,
+        mask: Tensor | None = None,             # (b t) bool
+        episode_starts: Tensor | None = None    # (b t) bool
+    ) -> Tensor | None:
+        seq_len = size(x, 'b [t] d')
+        if seq_len == 0:
+            return hidden
+
+        mask = pad_right_ndim_to(mask, 2) if exists(mask) else None
+        episode_starts = pad_right_ndim_to(episode_starts, 2) if exists(episode_starts) else None
+
+        for t in range(seq_len):
+            _, hidden = self(
+                x[:, t],
+                hidden,
+                reset = episode_starts[:, t] if exists(episode_starts) else None,
+                mask = mask[:, t] if exists(mask) else None
+            )
+
+        return hidden
+
+def resolve_gru(
+    gru: Module | bool | None,
+    dim: int,
+    *,
+    residual: bool = True
+) -> Module | None:
+    if isinstance(gru, Module):
+        return gru
+    return HiddenGRU(dim, residual = residual) if gru else None
+
+def warmup_gru_hidden(
+    gru: Module | None,
+    transition_mlp: Module,
+    seq_inputs: Tensor,                         # (b t d)
+    past_actions: Tensor,
+    num_discrete_actions: tuple[int, ...],
+    sim_context: Tensor | None = None,
+    *,
+    dim_explorative_latent: int = 0,
+    past_mask: Tensor | None = None,
+    episode_starts: Tensor | None = None,
+    hidden: Tensor | None = None,
+    detach: bool = False
+) -> Tensor | None:
+    if not exists(gru):
+        return None
+
+    batch, seq_len = shape(seq_inputs, '[b t] d')
+    if seq_len == 0:
+        return tree_map_detach(hidden) if detach else hidden
+
+    actions = format_action_seq(past_actions, num_discrete_actions, seq_inputs.dtype)
+    assert_shape(actions, 'b n d', b = batch, n = seq_len)
+
+    with (torch.no_grad() if detach else nullcontext()):
+        exp = resolve_explorative_latent(seq_inputs, None, dim_explorative_latent)
+        flat_in = tuple(
+            repeat(t, 'b d -> (b t) d', t = seq_len) if t.ndim == 2 else rearrange(t, 'b t d -> (b t) d')
+            for t in compact(seq_inputs, actions, sim_context, exp)
+        )
+        embeds = rearrange(transition_mlp(flat_in), '(b t) d -> b t d', b = batch, t = seq_len)
+        next_hidden = gru.scan(embeds, hidden, mask = past_mask, episode_starts = episode_starts)
+
+    return tree_map_detach(next_hidden) if detach else next_hidden
+
+def align_past_prefix(
+    past_states: State,
+    past_actions: Tensor,
+    past_mask: Tensor | None,
+    num_discrete_actions: tuple[int, ...],
+    dtype: torch.dtype
+):
+    past_states = ensure_seq(past_states)
+    actions = format_action_seq(past_actions, num_discrete_actions, dtype)
+    seq_len = min(size(flatten_state(past_states), 'b [t] d'), size(actions, 'b [t] d'))
+    past_states = tree_map_tensor(lambda t: slice_right_at_dim(t, seq_len, dim = 1), past_states)
+    actions = slice_right_at_dim(actions, seq_len, dim = 1)
+    if exists(past_mask):
+        past_mask = slice_right_at_dim(pad_right_ndim_to(past_mask, 2), seq_len, dim = 1)
+    return past_states, actions, past_mask
+
+def resolve_sim_context(
+    ref: Tensor,
+    sim_context: Tensor | None,
+    dim_sim_context: int,
+    *,
+    null_sim_context: Tensor | None = None,
+    dropout: float = 0.,
+    training: bool = False
+) -> Tensor | None:
+    if dim_sim_context == 0:
+        assert not exists(sim_context), '`sim_context` passed when `dim_sim_context == 0`'
+        return None
+
+    batch = size(ref, '[b] ...')
+    if not exists(sim_context):
+        assert exists(null_sim_context), '`sim_context` required unless `sim_context_dropout > 0`'
+        return repeat(null_sim_context.to(ref), 'd -> b d', b = batch)
+
+    assert_shape(sim_context, 'b d', b = batch, d = dim_sim_context)
+
+    if training and dropout > 0.:
+        drop = torch.rand(batch, device = sim_context.device) < dropout
+        sim_context = einx.where('b, d, b d -> b d', drop, null_sim_context.to(sim_context), sim_context)
+
+    return sim_context
+
 # world model
 
 Predictions = namedtuple('Predictions', ('state', 'terminal', 'reward', 'contacts'), defaults = (None,))
@@ -834,7 +1094,10 @@ class WorldModel(Module):
         physics_prior: Module | Callable | None = None,
         dim_physics_params: int | None = None,
         zero_init_physics_pred: bool = True,
-        physics_reg_weight: float = 0.
+        physics_reg_weight: float = 0.,
+        sim_context_dropout: float = 0.,
+        use_gru: Module | bool = False,
+        gru_residual: bool = True
     ):
         super().__init__()
         assert len(dim_hiddens) > 0
@@ -843,6 +1106,7 @@ class WorldModel(Module):
         assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
         assert jacobian_reg_weight >= 0. and jacobian_reg_margin >= 0.
         assert physics_reg_weight >= 0.
+        assert 0. <= sim_context_dropout <= 1. and (sim_context_dropout == 0. or dim_sim_context > 0)
 
         # explorative modeling - Gladstone et al. (2026); antithetic pairing - Jia et al. (2025)
 
@@ -883,6 +1147,10 @@ class WorldModel(Module):
         self.to_contact_pred = Linear(dim_embed, num_contacts) if num_contacts > 0 else None
         self.has_neural_heads = any(exists(h) for h in (self.to_state_pred, self.to_physics_pred, self.to_reward_pred, self.to_terminal_pred, self.to_contact_pred))
 
+        assert not (use_gru and not self.has_neural_heads), '`use_gru` requires at least one neural prediction head'
+        self.gru = resolve_gru(use_gru, dim_embed, residual = gru_residual)
+        self.has_gru = exists(self.gru)
+
         self.pred_reward = pred_reward
         self.pred_terminal = pred_terminal
         self.num_contacts = num_contacts
@@ -902,7 +1170,10 @@ class WorldModel(Module):
         if exists(self.to_terminal_pred):
             torch.nn.init.constant_(self.to_terminal_pred.bias, terminal_init_bias)
 
+        self.dim_sim_context = dim_sim_context
         self.has_sim_context = dim_sim_context > 0
+        self.sim_context_dropout = float(sim_context_dropout)
+        self.null_sim_context = Parameter(torch.zeros(dim_sim_context)) if (self.has_sim_context and sim_context_dropout > 0.) else None
         self.pred_residual_state = pred_residual_state
 
         # losses (temporal decay rho^t - Hansen et al. 2024; training noise - Sanchez-Gonzalez et al. 2020; jacobian reg - Fang et al. 2025)
@@ -916,6 +1187,44 @@ class WorldModel(Module):
         self.jacobian_reg_weight = float(jacobian_reg_weight)
         self.jacobian_reg_margin = float(jacobian_reg_margin)
 
+    def init_hidden(self, batch_size: int, *, device = None, dtype = None) -> Tensor | None:
+        return self.gru.init_hidden(batch_size, device = device, dtype = dtype) if self.has_gru else None
+
+    def reset_hidden(self, hidden: Tensor | None, done: Tensor) -> Tensor | None:
+        return self.gru.reset_hidden(hidden, done) if self.has_gru else None
+
+    def resolve_sim_context(self, ref: Tensor, sim_context: Tensor | None, *, apply_dropout: bool = True) -> Tensor | None:
+        return resolve_sim_context(
+            ref, sim_context, self.dim_sim_context,
+            null_sim_context = self.null_sim_context,
+            dropout = self.sim_context_dropout if apply_dropout else 0.,
+            training = self.training
+        )
+
+    def warmup_hidden(
+        self,
+        past_states: State,
+        past_actions: Tensor,
+        sim_context: Tensor | None = None,
+        *,
+        past_mask: Tensor | None = None,
+        episode_starts: Tensor | None = None,
+        hidden: Tensor | None = None,
+        detach: bool = True
+    ) -> Tensor | None:
+        if not self.has_gru:
+            return None
+        if exists(self.state_normalizer):
+            self.state_normalizer.init_stats(past_states)
+        flat = ensure_seq(flatten_state(past_states))
+        sim_context = self.resolve_sim_context(flat, sim_context, apply_dropout = False)
+        normed = self.state_normalizer.normalize(flat) if exists(self.state_normalizer) else flat
+        return warmup_gru_hidden(
+            self.gru, self.transition_mlp, normed, past_actions, self.num_discrete_actions, sim_context,
+            dim_explorative_latent = self.dim_explorative_latent, past_mask = past_mask,
+            episode_starts = episode_starts, hidden = hidden, detach = detach
+        )
+
     def rollout(
         self,
         state: State,
@@ -927,12 +1236,20 @@ class WorldModel(Module):
         next_contacts: Tensor | None = None,     # (b time num_contacts)
         *,
         contact_mask: Tensor | None = None,      # (b,), (b time), or (b time num_contacts)
+        hidden: Tensor | None = None,
+        past_states: State | None = None,
+        past_actions: Tensor | None = None,
+        past_mask: Tensor | None = None,
+        past_episode_starts: Tensor | None = None,
+        episode_starts: Tensor | None = None,
+        detach_warmup: bool = False,
         num_explorative_rollouts: int | None = None,
         explorative_latent_scale: float | None = None,
         rollout_loss_decay: float | None = None,
         state_noise_scale: float | None = None,
         jacobian_reg_weight: float | None = None,
-        update_normalizer: bool | None = None
+        update_normalizer: bool | None = None,
+        return_hidden: bool = False
     ):
         num_steps = size(actions, 'b [t] ...')
         k = default(num_explorative_rollouts, self.num_explorative_rollouts)
@@ -955,15 +1272,28 @@ class WorldModel(Module):
 
         state, inverse_state = flatten_state_with_inverse(state)
         next_states = flatten_state(next_states, match = inverse_state)
+        sim_context = self.resolve_sim_context(state, sim_context)
+
+        if self.has_gru and exists(past_states):
+            assert exists(past_actions), '`past_actions` required when `past_states` is passed'
+            hidden = self.warmup_hidden(
+                past_states, past_actions, sim_context,
+                past_mask = past_mask, episode_starts = past_episode_starts,
+                hidden = hidden, detach = detach_warmup
+            )
+        elif not self.has_gru:
+            assert not exists(hidden), '`hidden` passed to a non-recurrent world model'
 
         if self.training:
             state = add_state_noise(state, noise_scale, self.state_normalizer)
 
         assert not exists(next_contacts) or (next_contacts.ndim in (2, 3) and size(next_contacts, 'b [t] ...') == num_steps)
         assert not exists(contact_mask) or (contact_mask.ndim in (1, 2, 3) and (contact_mask.ndim == 1 or size(contact_mask, 'b [t] ...') == num_steps))
+        if exists(episode_starts):
+            assert_shape(episode_starts, 'b n', b = orig_batch, n = num_steps)
 
-        state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask = repeat_batch(
-            (state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask),
+        state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts = repeat_batch(
+            (state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts),
             k
         )
 
@@ -996,6 +1326,7 @@ class WorldModel(Module):
             next_reward = next_rewards[:, time_index] if exists(next_rewards) else None
             next_contact = next_contacts[:, time_index] if exists(next_contacts) else None
             step_contact_mask = (contact_mask if contact_mask.ndim == 1 else contact_mask[:, time_index]) if exists(contact_mask) else None
+            step_reset = episode_starts[:, time_index] if exists(episode_starts) else None
 
             # scale step-0 jacobian reg by (num_steps / step_weight) so (wm_loss / num_steps) has exact weight `jac_weight`
 
@@ -1004,7 +1335,7 @@ class WorldModel(Module):
             step_state = inverse_state(state) if self.structured_input else state
             step_next_state = inverse_state(next_state) if self.structured_input else next_state
 
-            loss, pred, losses = self(
+            loss, pred, losses, hidden = self(
                 step_state,
                 action,
                 sim_context,
@@ -1016,7 +1347,11 @@ class WorldModel(Module):
                 explorative_latent = explorative_latent,
                 jacobian_reg_weight = step_jac_weight,
                 reduce_loss = False,
-                update_normalizer = False
+                update_normalizer = False,
+                apply_sim_context_dropout = False,
+                hidden = hidden,
+                reset = step_reset,
+                return_hidden = True
             )
 
             total_loss = total_loss + step_weight * loss
@@ -1026,7 +1361,8 @@ class WorldModel(Module):
 
             state = flatten_state(pred.state, match = inverse_state) if self.structured_input else pred.state # feed prediction back in
 
-        return reduce_explorative_loss(total_loss, k), all_preds, all_losses
+        out = (reduce_explorative_loss(total_loss, k), all_preds, all_losses)
+        return (*out, hidden) if return_hidden else out
 
     def forward(
         self,
@@ -1042,7 +1378,11 @@ class WorldModel(Module):
         explorative_latent: Tensor | None = None,
         jacobian_reg_weight: float | None = None,
         reduce_loss: bool = True,
-        update_normalizer: bool | None = None
+        update_normalizer: bool | None = None,
+        apply_sim_context_dropout: bool = True,
+        hidden: Tensor | None = None,
+        reset: Tensor | None = None,
+        return_hidden: bool = False
     ):
         flat_state, inverse_state = flatten_state_with_inverse(state)
         flat_next_state = flatten_state(next_state, match = inverse_state) if exists(next_state) else None
@@ -1060,7 +1400,7 @@ class WorldModel(Module):
             action = to_one_hot(action, self.num_discrete_actions, state.dtype)
 
         assert action.ndim == 2, 'use `rollout` for a rollout loss'
-        assert self.has_sim_context == exists(sim_context)
+        sim_context = self.resolve_sim_context(state, sim_context, apply_dropout = apply_sim_context_dropout)
 
         explorative_latent = resolve_explorative_latent(state, explorative_latent, self.dim_explorative_latent)
 
@@ -1078,6 +1418,12 @@ class WorldModel(Module):
             norm_state = norm_state.detach().requires_grad_(True)
 
         embed = self.transition_mlp(compact(norm_state, action, sim_context, explorative_latent)) if self.has_neural_heads else None
+
+        next_hidden = None
+        if self.has_gru:
+            embed, next_hidden = self.gru(embed, hidden, reset = reset)
+        else:
+            assert not exists(hidden), '`hidden` passed to a non-recurrent world model'
 
         # physics prior - Xing et al. (2026)
 
@@ -1130,7 +1476,7 @@ class WorldModel(Module):
         # maybe loss
 
         if not need_loss:
-            return pred
+            return (pred, next_hidden) if return_hidden else pred
 
         total_loss = state.new_zeros(size(state, '[b] d'))
         state_loss = reward_loss = terminal_loss = contact_loss = None
@@ -1168,7 +1514,7 @@ class WorldModel(Module):
             total_loss = total_loss.mean()
             losses = Losses(*(t.mean() if exists(t) else None for t in losses))
 
-        return total_loss, pred, losses
+        return (total_loss, pred, losses, next_hidden) if return_hidden else (total_loss, pred, losses)
 
 # main class
 
@@ -1481,6 +1827,13 @@ class SuperMimic(Module):
         past_mask: Tensor | None = None,
         num_rollout_timesteps = 32,
         *,
+        past_states: State | None = None,
+        past_actor_goals: State | None = None,
+        world_model_hidden: Tensor | list[Tensor | None] | None = None,
+        actor_hidden: Tensor | None = None,
+        warmup_world_model_hidden: bool = True,
+        warmup_actor_hidden: bool = True,
+        detach_actor_warmup: bool = False,
         num_explorative_rollouts: int | None = None,
         explorative_latent_scale: float | None = None,
         wm_explorative_latent_scale: float | None = None,
@@ -1504,8 +1857,19 @@ class SuperMimic(Module):
             else:
                 self.obs_normalizer.init_stats(init_obs)
 
-        initial_state, sim_context, actor_goals, actor_cond, references, past_obs, past_actions, past_mask = repeat_batch(
-            (initial_state, sim_context, actor_goals, actor_cond, references, past_obs, past_actions, past_mask),
+        actor_has_gru = getattr(actor, 'has_gru', False)
+        world_model_has_gru = getattr(world_model, 'has_gru', False)
+        assert actor_has_gru or not exists(actor_hidden), '`actor_hidden` passed to a non-recurrent actor'
+        assert world_model_has_gru or not exists(world_model_hidden), '`world_model_hidden` passed to a non-recurrent world model'
+
+        world_model_past_states = default(past_states, past_obs if not (exists(self.actor_obs_key) or exists(self.state_to_obs)) else None)
+        if world_model_has_gru and warmup_world_model_hidden and exists(world_model_past_states) and exists(past_actions):
+            ps, pa, pm = align_past_prefix(world_model_past_states, past_actions, past_mask, self.num_discrete_actions, flatten_state(initial_state).dtype)
+            with frozen(world_model, eval = True):
+                world_model_hidden = world_model.warmup_hidden(ps, pa, sim_context, past_mask = pm, hidden = world_model_hidden, detach = True)
+
+        initial_state, sim_context, actor_goals, past_actor_goals, actor_cond, references, past_obs, past_actions, past_mask, world_model_hidden, actor_hidden = repeat_batch(
+            (initial_state, sim_context, actor_goals, past_actor_goals, actor_cond, references, past_obs, past_actions, past_mask, world_model_hidden, actor_hidden),
             k
         )
 
@@ -1526,25 +1890,60 @@ class SuperMimic(Module):
             )
 
         if exists(actor_goals) and exists(self.goal_window):
-            actor_goals = tree_map_tensor(lambda t: t[:, :num_rollout_timesteps], self.goal_window(actor_goals))
+            if exists(past_actor_goals):
+                past_actor_goals = ensure_seq(past_actor_goals)
+                past_len = size(flatten_state(past_actor_goals), 'b [t] d')
+                all_goals = self.goal_window(tree_map(lambda a, b: cat((a, b), dim = 1), past_actor_goals, actor_goals))
+                past_actor_goals = tree_map_tensor(lambda t: t[:, :past_len], all_goals)
+                actor_goals = tree_map_tensor(lambda t: t[:, past_len:past_len + num_rollout_timesteps], all_goals)
+            else:
+                actor_goals = tree_map_tensor(lambda t: t[:, :num_rollout_timesteps], self.goal_window(actor_goals))
 
         past_actions = self.maybe_one_hot_actions(past_actions, dtype)
 
-        obs_cache = None
-        if exists(self.obs_history) and exists(past_obs):
-            norm_past_obs = self.obs_normalizer.normalize(past_obs) if exists(self.obs_normalizer) else past_obs
-            obs_cache = self.obs_history.push(norm_past_obs, mask = past_mask)
+        structured = getattr(actor, 'structured_input', False)
+        if not structured and exists(explorative_latent):
+            actor_cond = safe_cat((actor_cond, explorative_latent), dim = -1)
 
-        act_cache = None
-        if exists(self.action_history):
-            act_cache = self.action_history.init_cache(
-                batch_size,
-                self.dim_action,
-                past = past_actions,
-                mask = past_mask,
-                device = device,
-                dtype = dtype
-            )
+        explorative_kwarg = dict(explorative_latent = explorative_latent) if exists(explorative_latent) else dict()
+
+        def step_actor(obs_in, goal_in, cond_in, past_act_in, *, hidden = None, mask = None):
+            gru_kw = dict(hidden = hidden, return_hidden = True) if actor_has_gru else dict()
+            if actor_has_gru and exists(mask):
+                gru_kw['mask'] = mask
+
+            if structured:
+                res = actor(obs_in, goal = goal_in, command = cond_in, past_action = past_act_in, **explorative_kwarg, **gru_kw)
+            else:
+                res = actor(compact(flatten_window(obs_in), flatten_window(past_act_in), flatten_window(goal_in), flatten_window(cond_in)), **gru_kw)
+            return res if actor_has_gru else (res, None)
+
+        norm_past_obs = self.obs_normalizer.normalize(past_obs) if (exists(self.obs_normalizer) and exists(past_obs)) else past_obs
+        obs_cache = act_cache = None
+
+        if actor_has_gru and warmup_actor_hidden and exists(norm_past_obs):
+            norm_past_obs = ensure_seq(norm_past_obs)
+            past_len = size(flatten_state(norm_past_obs), 'b [t] d')
+            warm_mask = slice_right_at_dim(pad_right_ndim_to(past_mask, 2), past_len, dim = 1) if exists(past_mask) else None
+            warm_act = slice_right_at_dim(ensure_seq(past_actions), past_len, dim = 1) if exists(past_actions) else None
+            warm_goals = ensure_seq(past_actor_goals) if exists(past_actor_goals) else None
+            act_offset = past_len - size(warm_act, 'b [t] d') if exists(warm_act) else past_len
+            act_cache = self.action_history.init_cache(batch_size, self.dim_action, device = device, dtype = dtype) if exists(self.action_history) else None
+
+            with (torch.no_grad() if detach_actor_warmup else nullcontext()):
+                for j in range(past_len):
+                    step_mask = warm_mask[:, j] if exists(warm_mask) else None
+                    p_obs = tree_map_tensor(lambda t: t[:, j], norm_past_obs)
+                    if exists(self.obs_history):
+                        p_obs, obs_cache = self.obs_history.step(p_obs, obs_cache, mask = step_mask)
+                    p_act = self.action_history.read(act_cache) if exists(self.action_history) else None
+                    p_goal = tree_map_tensor(lambda t: t[:, j], warm_goals) if exists(warm_goals) else (tree_map_tensor(lambda t: t[:, 0], actor_goals) if exists(actor_goals) else None)
+                    _, actor_hidden = step_actor(p_obs, p_goal, actor_cond, p_act, hidden = actor_hidden, mask = step_mask)
+                    if exists(self.action_history) and j >= act_offset:
+                        act_cache = self.action_history.push(warm_act[:, j - act_offset], act_cache, mask = step_mask)
+        else:
+            obs_cache = self.obs_history.push(norm_past_obs, mask = past_mask) if (exists(self.obs_history) and exists(norm_past_obs)) else None
+            act_cache = self.action_history.init_cache(batch_size, self.dim_action, past = past_actions, mask = past_mask, device = device, dtype = dtype) if exists(self.action_history) else None
 
         # rollout actor within frozen world model
 
@@ -1554,14 +1953,8 @@ class SuperMimic(Module):
         action_probe = None
 
         obs_noise = default(self.observation_noise_dict, self.observation_noise_scale)
-        structured = getattr(actor, 'structured_input', False)
         structured_wm = getattr(world_model, 'structured_input', False)
         is_latent_wm = hasattr(world_model, 'encode') and hasattr(world_model, 'forward_from_latent')
-
-        if not structured and exists(explorative_latent):
-            actor_cond = safe_cat((actor_cond, explorative_latent), dim = -1)
-
-        explorative_kwarg = dict(explorative_latent = explorative_latent) if exists(explorative_latent) else dict()
 
         wm_dim_latent = getattr(world_model, 'dim_explorative_latent', 0)
         wm_latent_scale = default(wm_explorative_latent_scale, self.wm_explorative_latent_scale)
@@ -1573,6 +1966,7 @@ class SuperMimic(Module):
 
         with frozen(world_model, eval = True):
             latent = world_model.encode(state) if is_latent_wm else None
+            step_world_model = world_model.forward_from_latent if is_latent_wm else world_model
 
             for t in range(num_rollout_timesteps):
                 obs = self.extract_obs(inverse_state(state), sim_context)
@@ -1587,15 +1981,7 @@ class SuperMimic(Module):
                 past_action = self.action_history.read(act_cache) if exists(self.action_history) else None
                 actor_goal = tree_map_tensor(lambda x: x[:, t], actor_goals) if exists(actor_goals) else None
 
-                if structured:
-                    action = actor(obs, goal = actor_goal, command = actor_cond, past_action = past_action, **explorative_kwarg)
-                else:
-                    action = actor(compact(
-                        flatten_window(obs),
-                        flatten_window(past_action),
-                        flatten_window(actor_goal),
-                        flatten_window(actor_cond)
-                    ))
+                action, actor_hidden = step_actor(obs, actor_goal, actor_cond, past_action, hidden = actor_hidden)
 
                 if self.has_discrete_actions:
                     if is_tensor(action) and len(self.num_discrete_actions) > 1:
@@ -1614,12 +2000,12 @@ class SuperMimic(Module):
                 if exists(self.action_history):
                     act_cache = self.action_history.push(action, act_cache)
 
-                if is_latent_wm:
-                    pred = world_model.forward_from_latent(latent, action, sim_context, **wm_explorative_kwarg)
-                    latent = pred.latent
-                else:
-                    wm_state = inverse_state(state) if structured_wm else state
-                    pred = world_model(wm_state, action, sim_context, **wm_explorative_kwarg)
+                world_model_in = latent if is_latent_wm else (inverse_state(state) if structured_wm else state)
+                world_model_gru_kw = dict(hidden = world_model_hidden, return_hidden = True) if world_model_has_gru else dict()
+
+                res = step_world_model(world_model_in, action, sim_context, **wm_explorative_kwarg, **world_model_gru_kw)
+                pred, world_model_hidden = res if world_model_has_gru else (res, None)
+                latent = pred.latent if is_latent_wm else None
 
                 state = flatten_state(pred.state, match = inverse_state) if structured_wm else pred.state
                 states.append(state)

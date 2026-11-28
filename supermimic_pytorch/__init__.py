@@ -5,7 +5,9 @@ from supermimic_pytorch.welford_normalizer import (
 
 from supermimic_pytorch.supermimic import (
     WorldModel,
+    HiddenGRU,
     LagrangianPrior,
+    Actor,
     HumanoidActor,
     Critic,
     SuperMimic,

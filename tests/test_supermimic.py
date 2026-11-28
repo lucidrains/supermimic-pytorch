@@ -9,6 +9,7 @@ from torch_einops_utils import tree_map_tensor
 from supermimic_pytorch import (
     WorldModel,
     LagrangianPrior,
+    Actor,
     HumanoidActor,
     Critic,
     SuperMimic,
@@ -203,6 +204,86 @@ def test_e2e_supermimic(dict_state, use_critic, use_ema, normed_mlp, use_history
         assert not has_grads(critic)
         assert not has_grads(supermimic.target_critic)
 
+@pytest.mark.parametrize('world_model_gru', (False, True))
+@pytest.mark.parametrize('policy_gru', (False, True))
+@pytest.mark.parametrize('sim_context_dropout', (0., 0.5))
+def test_e2e_gru_world_model_and_policy(world_model_gru, policy_gru, sim_context_dropout):
+    batch_size, past_len, horizon = 2, 3, 4
+    dim_state, dim_action, dim_ctx, dim_goal, dim_cond = 16, 6, 8, 5, 4
+
+    world_model = WorldModel(
+        dim_state = dim_state,
+        dim_action = dim_action,
+        dim_sim_context = dim_ctx,
+        dim_hiddens = (16, 16),
+        pred_reward = True,
+        pred_terminal = True,
+        use_gru = world_model_gru,
+        sim_context_dropout = sim_context_dropout
+    )
+
+    actor = Actor(
+        dim_state + dim_goal + dim_cond,
+        32,
+        dim_action,
+        activation = nn.GELU(),
+        use_gru = policy_gru
+    )
+
+    critic = Critic(dim_state = dim_state, dim_goal = dim_goal, dim_sim_context = dim_ctx, dim_hiddens = (16,))
+    supermimic = SuperMimic(actor = actor, world_model = world_model, critic = critic)
+
+    state = torch.randn(batch_size, dim_state)
+    sim_context = torch.randn(batch_size, dim_ctx)
+    past_states = torch.randn(batch_size, past_len, dim_state)
+    past_actions = torch.randn(batch_size, past_len, dim_action)
+    past_mask = torch.tensor([[False, True, True], [True, True, True]])
+
+    world_model_loss, _, _ = world_model.rollout(
+        state,
+        torch.randn(batch_size, horizon, dim_action),
+        torch.randn(batch_size, horizon, dim_state),
+        sim_context,
+        next_terminals = torch.randint(0, 2, (batch_size, horizon)).float(),
+        next_rewards = torch.randn(batch_size, horizon),
+        past_states = past_states,
+        past_actions = past_actions,
+        past_mask = past_mask
+    )
+    world_model_loss.backward()
+    assert has_grads(world_model)
+    world_model.zero_grad()
+
+    goals = torch.randn(batch_size, horizon + 1, dim_goal)
+    cond = torch.randn(batch_size, dim_cond)
+    rollout_ctx = None if sim_context_dropout > 0. else sim_context
+
+    rollout = supermimic(
+        state,
+        rollout_ctx,
+        actor_goals = goals,
+        actor_cond = cond,
+        past_obs = past_states,
+        past_actions = past_actions,
+        past_mask = past_mask,
+        past_actor_goals = torch.randn(batch_size, past_len, dim_goal),
+        num_rollout_timesteps = horizon
+    )
+
+    actor_loss = supermimic.actor_loss(
+        rollout.rewards,
+        rollout.terminals,
+        final_state = rollout.states[:, -1],
+        final_goal = goals[:, -1],
+        sim_context = sim_context
+    )
+    actor_loss.backward()
+
+    assert has_nonzero_grads(actor)
+    if policy_gru:
+        assert has_nonzero_grads(actor.gru)
+    assert not has_grads(world_model)
+
 # 2. discrete & multi-discrete actions
 
 @pytest.mark.parametrize('num_discrete_actions, split_actor_output', (
@@ -296,7 +377,9 @@ def test_e2e_discrete_actions(num_discrete_actions, split_actor_output):
 @pytest.mark.parametrize('mode', ('motion', 'velocity'))
 @pytest.mark.parametrize('pad_mode', ('zero', 'replicate', 'learned'))
 @pytest.mark.parametrize('action_window', (1, 10))
-def test_e2e_unitree_humanoid(mode, pad_mode, action_window):
+@pytest.mark.parametrize('world_model_gru', (False, True))
+@pytest.mark.parametrize('policy_gru', (False, True))
+def test_e2e_unitree_humanoid(mode, pad_mode, action_window, world_model_gru, policy_gru):
     batch_size = 2
     horizon = 5
     num_goal_frames = 10
@@ -306,7 +389,8 @@ def test_e2e_unitree_humanoid(mode, pad_mode, action_window):
         dim_action = 29,
         dim_sim_context = 33,
         dim_hiddens = (32,),
-        pred_residual_state = False
+        pred_residual_state = False,
+        use_gru = world_model_gru
     )
 
     actor = HumanoidActor(
@@ -315,7 +399,8 @@ def test_e2e_unitree_humanoid(mode, pad_mode, action_window):
         num_action_frames = action_window,
         num_goal_frames = num_goal_frames,
         dim_hiddens = (16,),
-        dim_velocity_hiddens = (16,)
+        dim_velocity_hiddens = (16,),
+        use_gru = policy_gru
     )
 
     critic = Critic(

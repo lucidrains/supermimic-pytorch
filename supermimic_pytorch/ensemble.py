@@ -1,4 +1,5 @@
 from __future__ import annotations
+from contextlib import nullcontext
 from typing import Callable, Literal, Sequence
 
 import torch
@@ -29,6 +30,15 @@ def maybe_bootstrap(enabled: bool, batch: int, device, *trees):
 
     idx = torch.randint(0, batch, (batch,), device = device)
     return tuple(tree_map_tensor(lambda t: t[idx], tree) if exists(tree) else None for tree in trees)
+
+def has_gru(module: Module) -> bool:
+    return getattr(module, 'has_gru', False)
+
+def gru_kwargs(member, hidden, return_hidden, **extra):
+    if has_gru(member):
+        return dict(hidden = hidden, return_hidden = return_hidden, **extra)
+    assert not exists(hidden), '`hidden` passed to a non-recurrent world model member'
+    return dict()
 
 # ensemble world model - Yu et al. (2020, MOPO); Li, Krause & Hutter (2026, RWM-U)
 
@@ -71,6 +81,24 @@ class WorldModelEnsemble(Module):
         self.has_discrete_actions = first.has_discrete_actions
         self.dim_explorative_latent = first.dim_explorative_latent
         self.num_contacts = first.num_contacts
+        self.has_gru = any(has_gru(m) for m in self.members)
+
+    def unpack_hidden(self, hidden):
+        if not exists(hidden):
+            return [None] * self.num_members
+        assert isinstance(hidden, (list, tuple)) and len(hidden) == self.num_members
+        return list(hidden)
+
+    def init_hidden(self, batch_size: int, *, device = None, dtype = None):
+        return [m.init_hidden(batch_size, device = device, dtype = dtype) if has_gru(m) else None for m in self.members] if self.has_gru else None
+
+    def reset_hidden(self, hidden, done: Tensor):
+        return [m.reset_hidden(h, done) if has_gru(m) else None for m, h in zip(self.members, self.unpack_hidden(hidden))] if exists(hidden) else None
+
+    def warmup_hidden(self, past_states: State, past_actions: Tensor, sim_context: Tensor | None = None, *, hidden = None, **kwargs):
+        if not self.has_gru:
+            return None
+        return [m.warmup_hidden(past_states, past_actions, sim_context, hidden = h, **kwargs) if has_gru(m) else None for m, h in zip(self.members, self.unpack_hidden(hidden))]
 
     @torch.no_grad()
     def update_ema(self):
@@ -113,36 +141,37 @@ class WorldModelEnsemble(Module):
         next_contacts: Tensor | None = None,
         *,
         contact_mask: Tensor | None = None,
+        hidden = None,
+        past_states: State | None = None,
+        past_actions: Tensor | None = None,
+        past_mask: Tensor | None = None,
+        past_episode_starts: Tensor | None = None,
+        episode_starts: Tensor | None = None,
         bootstrap_resample: bool | None = None,
+        return_hidden: bool = False,
         **kwargs
     ):
         use_bootstrap = default(bootstrap_resample, self.bootstrap_resample) and self.training
         batch, device = batch_size_of(state), actions.device
 
-        member_losses, member_preds, member_step_losses = [], [], []
+        member_losses, member_preds, member_step_losses, next_hiddens = [], [], [], []
 
-        for member in self.members:
-            m_s, m_a, m_ns, m_ctx, m_nt, m_nr, m_nc, m_cm = maybe_bootstrap(
+        for member, m_h in zip(self.members, self.unpack_hidden(hidden)):
+            m_s, m_a, m_ns, m_ctx, m_nt, m_nr, m_nc, m_cm, m_h, m_ps, m_pa, m_pm, m_pes, m_es = maybe_bootstrap(
                 use_bootstrap, batch, device,
-                state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask
+                state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask,
+                m_h, past_states, past_actions, past_mask, past_episode_starts, episode_starts
             )
-
-            loss, preds, losses = member.rollout(
-                m_s, m_a, m_ns,
-                sim_context = m_ctx,
-                next_terminals = m_nt,
-                next_rewards = m_nr,
-                next_contacts = m_nc,
-                contact_mask = m_cm,
-                **kwargs
-            )
+            gru_kw = gru_kwargs(member, m_h, return_hidden, past_states = m_ps, past_actions = m_pa, past_mask = m_pm, past_episode_starts = m_pes, episode_starts = m_es)
+            res = member.rollout(m_s, m_a, m_ns, sim_context = m_ctx, next_terminals = m_nt, next_rewards = m_nr, next_contacts = m_nc, contact_mask = m_cm, **kwargs, **gru_kw)
+            loss, preds, losses, m_nh = res if (gru_kw and return_hidden) else (*res, None)
             member_losses.append(loss)
             member_preds.append(preds)
             member_step_losses.append(losses)
+            next_hiddens.append(m_nh)
 
-        mean_loss = torch.stack(member_losses).mean(dim = 0)
-        agg_preds = [self.aggregate_predictions(step_preds) for step_preds in zip(*member_preds)]
-        return mean_loss, agg_preds, member_step_losses
+        out = (torch.stack(member_losses).mean(dim = 0), [self.aggregate_predictions(s) for s in zip(*member_preds)], member_step_losses)
+        return (*out, next_hiddens) if return_hidden else out
 
     def forward(
         self,
@@ -155,42 +184,60 @@ class WorldModelEnsemble(Module):
         next_contacts: Tensor | None = None,
         *,
         contact_mask: Tensor | None = None,
+        hidden = None,
+        reset: Tensor | None = None,
+        return_hidden: bool = False,
         rollout_mode: Literal['mean', 'random'] | None = None,
         bootstrap_resample: bool | None = None,
         **kwargs
     ):
         need_loss = exists(next_state) or exists(next_terminal) or exists(next_reward) or exists(next_contacts)
+        hiddens = self.unpack_hidden(hidden)
 
         if need_loss:
             use_bootstrap = default(bootstrap_resample, self.bootstrap_resample) and self.training
             batch, device = batch_size_of(state), action.device
+            member_losses, preds, losses_list, next_hiddens = [], [], [], []
 
-            member_losses, preds, losses_list = [], [], []
-
-            for member in self.members:
-                m_s, m_a, m_ctx, m_ns, m_nt, m_nr, m_nc, m_cm = maybe_bootstrap(
+            for member, m_h in zip(self.members, hiddens):
+                m_s, m_a, m_ctx, m_ns, m_nt, m_nr, m_nc, m_cm, m_h, m_rst = maybe_bootstrap(
                     use_bootstrap, batch, device,
-                    state, action, sim_context, next_state, next_terminal, next_reward, next_contacts, contact_mask
+                    state, action, sim_context, next_state, next_terminal, next_reward, next_contacts, contact_mask, m_h, reset
                 )
-                loss, pred, losses = member(
-                    m_s, m_a, m_ctx, m_ns, m_nt, m_nr, m_nc,
-                    contact_mask = m_cm,
-                    **kwargs
-                )
+                gru_kw = gru_kwargs(member, m_h, return_hidden, reset = m_rst)
+                res = member(m_s, m_a, m_ctx, m_ns, m_nt, m_nr, m_nc, contact_mask = m_cm, **kwargs, **gru_kw)
+                loss, pred, losses, m_nh = res if (gru_kw and return_hidden) else (*res, None)
                 member_losses.append(loss)
                 preds.append(pred)
                 losses_list.append(losses)
+                next_hiddens.append(m_nh)
 
-            mean_loss = torch.stack(member_losses).mean(dim = 0)
-            return mean_loss, self.aggregate_predictions(preds), losses_list
+            out = (torch.stack(member_losses).mean(dim = 0), self.aggregate_predictions(preds), losses_list)
+            return (*out, next_hiddens) if return_hidden else out
 
         mode = default(rollout_mode, self.rollout_mode)
+        random_idx = int(torch.randint(0, self.num_members, ()).item()) if (mode == 'random' and torch.is_grad_enabled()) else None
 
-        # random member sampling during differentiable rollouts
+        # keep non-selected members' GRU hidden synced under no_grad when sampling a random member
 
-        if mode == 'random' and torch.is_grad_enabled():
-            idx = int(torch.randint(0, self.num_members, ()).item())
-            pred = self.members[idx](state, action, sim_context, **kwargs)
-            return EnsemblePredictions(pred.state, pred.terminal, pred.reward, None, None, None, pred.contacts)
+        if exists(random_idx) and not (return_hidden and self.has_gru):
+            member, m_h = self.members[random_idx], hiddens[random_idx]
+            pred = member(state, action, sim_context, **kwargs, **gru_kwargs(member, m_h, False, reset = reset))
+            out = EnsemblePredictions(pred.state, pred.terminal, pred.reward, None, None, None, pred.contacts)
+            return (out, [None] * self.num_members) if return_hidden else out
 
-        return self.aggregate_predictions([member(state, action, sim_context, **kwargs) for member in self.members])
+        preds, next_hiddens = [], []
+        for i, (member, m_h) in enumerate(zip(self.members, hiddens)):
+            gru_kw = gru_kwargs(member, m_h, return_hidden, reset = reset)
+            with (torch.no_grad() if (exists(random_idx) and i != random_idx) else nullcontext()):
+                res = member(state, action, sim_context, **kwargs, **gru_kw)
+            m_pred, m_nh = res if (gru_kw and return_hidden) else (res, None)
+            preds.append(m_pred)
+            next_hiddens.append(m_nh)
+
+        if exists(random_idx):
+            p = preds[random_idx]
+            return EnsemblePredictions(p.state, p.terminal, p.reward, None, None, None, p.contacts), next_hiddens
+
+        agg = self.aggregate_predictions(preds)
+        return (agg, next_hiddens) if return_hidden else agg

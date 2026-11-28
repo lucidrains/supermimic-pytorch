@@ -1,16 +1,17 @@
 from __future__ import annotations
 from collections import namedtuple
+from contextlib import nullcontext
 
 import torch
 from torch import Tensor
-from torch.nn import Module, Linear, GELU
+from torch.nn import Module, Parameter, Linear, GELU
 import torch.nn.functional as F
 from torch.utils._pytree import tree_map
 
 from einops import rearrange, reduce
 from ema_pytorch import EMA
 from torch_einops_utils import binary_cross_entropy_with_logits, freeze, unfreeze
-from torch_einops_utils.shape import size
+from torch_einops_utils.shape import assert_shape, shape, size
 
 from x_mlps_pytorch import MLP
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
@@ -21,6 +22,7 @@ from supermimic_pytorch.supermimic import (
     batch_size_of,
     calc_contact_loss,
     default,
+    ensure_seq,
     flatten_state,
     flatten_state_with_inverse,
     prepend_state,
@@ -28,11 +30,14 @@ from supermimic_pytorch.supermimic import (
     repeat_batch,
     resolve_action_dim,
     resolve_explorative_latent,
+    resolve_gru,
     resolve_normalizer,
+    resolve_sim_context,
     rollout_step_weights,
     sample_explorative_latent,
     state_jacobian_hinge_loss,
-    to_one_hot
+    to_one_hot,
+    warmup_gru_hidden
 )
 from supermimic_pytorch.welford_normalizer import WelfordNormalizer
 
@@ -92,7 +97,10 @@ class LatentWorldModel(Module):
         dim_explorative_latent: int = 0,
         explorative_latent_scale: float = 0.25,
         antithetic_explorative_latent: bool = True,
-        state_normalizer: WelfordNormalizer | bool | None = None
+        state_normalizer: WelfordNormalizer | bool | None = None,
+        sim_context_dropout: float = 0.,
+        use_gru: Module | bool = False,
+        gru_residual: bool = True
     ):
         super().__init__()
         assert len(dim_hiddens) > 0
@@ -100,6 +108,7 @@ class LatentWorldModel(Module):
         assert 0. < rollout_loss_decay <= 1., '`rollout_loss_decay` must be in (0, 1]'
         assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
         assert jacobian_reg_weight >= 0. and jacobian_reg_margin >= 0.
+        assert 0. <= sim_context_dropout <= 1. and (sim_context_dropout == 0. or dim_sim_context > 0)
 
         # explorative modeling - Gladstone et al. (2026); antithetic pairing - Jia et al. (2025)
 
@@ -152,6 +161,9 @@ class LatentWorldModel(Module):
         # predictions
 
         dim_embed = last(dim_hiddens)
+        self.gru = resolve_gru(use_gru, dim_embed, residual = gru_residual)
+        self.has_gru = exists(self.gru)
+
         self.to_latent_pred = Linear(dim_embed, dim_latent)
         self.to_reward_pred = Linear(dim_embed, 1) if pred_reward else None
         self.to_terminal_pred = Linear(dim_embed, 1) if pred_terminal else None
@@ -170,7 +182,10 @@ class LatentWorldModel(Module):
         if exists(self.to_terminal_pred):
             torch.nn.init.constant_(self.to_terminal_pred.bias, terminal_init_bias)
 
+        self.dim_sim_context = dim_sim_context
         self.has_sim_context = dim_sim_context > 0
+        self.sim_context_dropout = float(sim_context_dropout)
+        self.null_sim_context = Parameter(torch.zeros(dim_sim_context)) if (self.has_sim_context and sim_context_dropout > 0.) else None
         self.pred_residual_latent = pred_residual_latent
 
         # losses (temporal decay rho^t - Hansen et al. 2024; training noise - Sanchez-Gonzalez et al. 2020; jacobian reg - Fang et al. 2025)
@@ -228,6 +243,46 @@ class LatentWorldModel(Module):
         self.target_state_encoder.update()
         return self
 
+    def init_hidden(self, batch_size: int, *, device = None, dtype = None) -> Tensor | None:
+        return self.gru.init_hidden(batch_size, device = device, dtype = dtype) if self.has_gru else None
+
+    def reset_hidden(self, hidden: Tensor | None, done: Tensor) -> Tensor | None:
+        return self.gru.reset_hidden(hidden, done) if self.has_gru else None
+
+    def resolve_sim_context(self, ref: Tensor, sim_context: Tensor | None, *, apply_dropout: bool = True) -> Tensor | None:
+        return resolve_sim_context(
+            ref, sim_context, self.dim_sim_context,
+            null_sim_context = self.null_sim_context,
+            dropout = self.sim_context_dropout if apply_dropout else 0.,
+            training = self.training
+        )
+
+    def warmup_hidden(
+        self,
+        past_states: State,
+        past_actions: Tensor,
+        sim_context: Tensor | None = None,
+        *,
+        past_mask: Tensor | None = None,
+        episode_starts: Tensor | None = None,
+        hidden: Tensor | None = None,
+        detach: bool = True
+    ) -> Tensor | None:
+        if not self.has_gru:
+            return None
+        if exists(self.state_normalizer):
+            self.state_normalizer.init_stats(past_states)
+        flat = ensure_seq(flatten_state(past_states))
+        sim_context = self.resolve_sim_context(flat, sim_context, apply_dropout = False)
+        b, t = shape(flat, '[b t] d')
+        with (torch.no_grad() if detach else nullcontext()):
+            latents = rearrange(self.encode(rearrange(flat, 'b t d -> (b t) d')), '(b t) d -> b t d', b = b, t = t)
+        return warmup_gru_hidden(
+            self.gru, self.transition_mlp, latents, past_actions, self.num_discrete_actions, sim_context,
+            dim_explorative_latent = self.dim_explorative_latent, past_mask = past_mask,
+            episode_starts = episode_starts, hidden = hidden, detach = detach
+        )
+
     def rollout(
         self,
         state: State,
@@ -239,12 +294,20 @@ class LatentWorldModel(Module):
         next_contacts: Tensor | None = None,     # (b time num_contacts)
         *,
         contact_mask: Tensor | None = None,      # (b,), (b time), or (b time num_contacts)
+        hidden: Tensor | None = None,
+        past_states: State | None = None,
+        past_actions: Tensor | None = None,
+        past_mask: Tensor | None = None,
+        past_episode_starts: Tensor | None = None,
+        episode_starts: Tensor | None = None,
+        detach_warmup: bool = False,
         num_explorative_rollouts: int | None = None,
         explorative_latent_scale: float | None = None,
         rollout_loss_decay: float | None = None,
         state_noise_scale: float | None = None,
         jacobian_reg_weight: float | None = None,
-        update_normalizer: bool | None = None
+        update_normalizer: bool | None = None,
+        return_hidden: bool = False
     ):
         num_steps = size(actions, 'b [t] ...')
         k = default(num_explorative_rollouts, self.num_explorative_rollouts)
@@ -265,15 +328,28 @@ class LatentWorldModel(Module):
 
         state, inverse_state = flatten_state_with_inverse(state)
         next_states = flatten_state(next_states, match = inverse_state)
+        sim_context = self.resolve_sim_context(state, sim_context)
+
+        if self.has_gru and exists(past_states):
+            assert exists(past_actions), '`past_actions` required when `past_states` is passed'
+            hidden = self.warmup_hidden(
+                past_states, past_actions, sim_context,
+                past_mask = past_mask, episode_starts = past_episode_starts,
+                hidden = hidden, detach = detach_warmup
+            )
+        elif not self.has_gru:
+            assert not exists(hidden), '`hidden` passed to a non-recurrent world model'
 
         if self.training:
             state = add_state_noise(state, noise_scale, self.state_normalizer)
 
         assert not exists(next_contacts) or (next_contacts.ndim in (2, 3) and size(next_contacts, 'b [t] ...') == num_steps)
         assert not exists(contact_mask) or (contact_mask.ndim in (1, 2, 3) and (contact_mask.ndim == 1 or size(contact_mask, 'b [t] ...') == num_steps))
+        if exists(episode_starts):
+            assert_shape(episode_starts, 'b n', b = orig_batch, n = num_steps)
 
-        state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask = repeat_batch(
-            (state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask),
+        state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts = repeat_batch(
+            (state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts),
             k
         )
 
@@ -308,10 +384,11 @@ class LatentWorldModel(Module):
             next_reward = next_rewards[:, time_index] if exists(next_rewards) else None
             next_contact = next_contacts[:, time_index] if exists(next_contacts) else None
             step_contact_mask = (contact_mask if contact_mask.ndim == 1 else contact_mask[:, time_index]) if exists(contact_mask) else None
+            step_reset = episode_starts[:, time_index] if exists(episode_starts) else None
 
             step_jac_weight = (jac_weight * num_steps / step_weight) if (time_index == 0 and jac_weight > 0.) else 0.
 
-            loss, pred, losses = self.forward_from_latent(
+            loss, pred, losses, hidden = self.forward_from_latent(
                 latent,
                 action,
                 sim_context,
@@ -323,7 +400,11 @@ class LatentWorldModel(Module):
                 explorative_latent = explorative_latent,
                 jacobian_reg_weight = step_jac_weight,
                 reduce_loss = False,
-                update_normalizer = False
+                update_normalizer = False,
+                apply_sim_context_dropout = False,
+                hidden = hidden,
+                reset = step_reset,
+                return_hidden = True
             )
 
             total_loss = total_loss + step_weight * loss
@@ -333,7 +414,8 @@ class LatentWorldModel(Module):
 
             latent = pred.latent # feed predicted latent back in
 
-        return reduce_explorative_loss(total_loss, k), all_preds, all_losses
+        out = (reduce_explorative_loss(total_loss, k), all_preds, all_losses)
+        return (*out, hidden) if return_hidden else out
 
     def forward_from_latent(
         self,
@@ -350,13 +432,17 @@ class LatentWorldModel(Module):
         explorative_latent: Tensor | None = None,
         jacobian_reg_weight: float | None = None,
         reduce_loss: bool = True,
-        update_normalizer: bool | None = None
+        update_normalizer: bool | None = None,
+        apply_sim_context_dropout: bool = True,
+        hidden: Tensor | None = None,
+        reset: Tensor | None = None,
+        return_hidden: bool = False
     ):
         if self.has_discrete_actions and not action.is_floating_point():
             action = to_one_hot(action, self.num_discrete_actions, latent.dtype)
 
         assert action.ndim == 2, 'use `rollout` for a rollout loss'
-        assert self.has_sim_context == exists(sim_context)
+        sim_context = self.resolve_sim_context(latent, sim_context, apply_dropout = apply_sim_context_dropout)
 
         explorative_latent = resolve_explorative_latent(latent, explorative_latent, self.dim_explorative_latent)
 
@@ -368,6 +454,12 @@ class LatentWorldModel(Module):
             latent = latent.detach().requires_grad_(True)
 
         embed = self.transition_mlp(compact(latent, action, sim_context, explorative_latent))
+
+        next_hidden = None
+        if self.has_gru:
+            embed, next_hidden = self.gru(embed, hidden, reset = reset)
+        else:
+            assert not exists(hidden), '`hidden` passed to a non-recurrent world model'
 
         pred_latent = self.to_latent_pred(embed)
 
@@ -419,7 +511,7 @@ class LatentWorldModel(Module):
         # maybe loss
 
         if not need_loss:
-            return pred
+            return (pred, next_hidden) if return_hidden else pred
 
         total_loss = latent.new_zeros(size(latent, '[b] d'))
         state_loss = latent_loss = recon_loss = terminal_loss = reward_loss = contact_loss = None
@@ -464,7 +556,7 @@ class LatentWorldModel(Module):
             total_loss = total_loss.mean()
             losses = Losses(*(t.mean() if exists(t) else None for t in losses))
 
-        return total_loss, pred, losses
+        return (total_loss, pred, losses, next_hidden) if return_hidden else (total_loss, pred, losses)
 
     def forward(
         self,
@@ -480,7 +572,11 @@ class LatentWorldModel(Module):
         explorative_latent: Tensor | None = None,
         jacobian_reg_weight: float | None = None,
         reduce_loss: bool = True,
-        update_normalizer: bool | None = None
+        update_normalizer: bool | None = None,
+        apply_sim_context_dropout: bool = True,
+        hidden: Tensor | None = None,
+        reset: Tensor | None = None,
+        return_hidden: bool = False
     ):
         flat_state, inverse_state = flatten_state_with_inverse(state)
 
@@ -506,5 +602,9 @@ class LatentWorldModel(Module):
             explorative_latent = explorative_latent,
             jacobian_reg_weight = jacobian_reg_weight,
             reduce_loss = reduce_loss,
-            update_normalizer = False
+            update_normalizer = False,
+            apply_sim_context_dropout = apply_sim_context_dropout,
+            hidden = hidden,
+            reset = reset,
+            return_hidden = return_hidden
         )
