@@ -537,15 +537,22 @@ class Actor(Module):
         activation: Module = GELU(),
         normed_mlp: bool = False,
         use_gru: Module | bool = False,
-        gru_residual: bool = True
+        gru_residual: bool = False,
+        recirculate: Module | Callable[[Tensor, Tensor], Tensor] | bool | None = None
     ):
         super().__init__()
         assert len(dims) >= 1
         *dim_hiddens, dim_out = dims
-        assert not use_gru or len(dim_hiddens) >= 1, '`use_gru` requires at least one hidden dim'
+        assert not (use_gru or recirculate) or len(dim_hiddens) >= 1, '`use_gru` / `recirculate` requires at least one hidden dim'
 
         mlp_klass = NormedMLP if normed_mlp else MLP
-        self.gru = resolve_gru(use_gru, last(dim_hiddens), residual = gru_residual) if use_gru else None
+        self.gru = resolve_gru(
+            use_gru,
+            last(dim_hiddens),
+            residual = gru_residual,
+            recirculate = recirculate,
+            dim_initial = dim_hiddens[0]
+        ) if (use_gru or recirculate) else None
         self.has_gru = exists(self.gru)
 
         net_dims = dim_hiddens if self.has_gru else dims
@@ -567,14 +574,10 @@ class Actor(Module):
         mask: Tensor | None = None,
         return_hidden: bool = False
     ):
-        out = self.net(x)
-        next_hidden = None
+        out, next_hidden = run_recurrent(self.net, x, self.gru, hidden = hidden, reset = reset, mask = mask)
 
         if self.has_gru:
-            out, next_hidden = self.gru(out, hidden, reset = reset, mask = mask)
             out = self.to_out(out)
-        else:
-            assert not exists(hidden), '`hidden` passed to a non-recurrent actor'
 
         return (out, next_hidden) if return_hidden else out
 
@@ -600,7 +603,8 @@ class HumanoidActor(StructuredActor):
         dim_velocity_hiddens = (256, 256),
         activation = GELU(),
         use_gru: Module | bool = False,
-        gru_residual: bool = True
+        gru_residual: bool = False,
+        recirculate: Module | Callable[[Tensor, Tensor], Tensor] | bool | None = None
     ):
         super().__init__()
         assert dim_explorative_latent >= 0
@@ -618,9 +622,15 @@ class HumanoidActor(StructuredActor):
             Tanh()
         )
 
-        assert not use_gru or len(dim_hiddens) >= 1, '`use_gru` requires at least one hidden dim'
+        assert not (use_gru or recirculate) or len(dim_hiddens) >= 1, '`use_gru` / `recirculate` requires at least one hidden dim'
 
-        self.gru = resolve_gru(use_gru, last(dim_hiddens), residual = gru_residual) if use_gru else None
+        self.gru = resolve_gru(
+            use_gru,
+            last(dim_hiddens),
+            residual = gru_residual,
+            recirculate = recirculate,
+            dim_initial = dim_hiddens[0]
+        ) if (use_gru or recirculate) else None
         self.has_gru = exists(self.gru)
 
         net_dims = dim_hiddens if self.has_gru else (*dim_hiddens, dim_action)
@@ -674,14 +684,12 @@ class HumanoidActor(StructuredActor):
         # (motion goal, (velocity command, obs history), obs history [+ explorative latent])
 
         inputs = (goal, velocity_input, policy_obs)
-        out = self.net(inputs, select_inputs = select_inputs)
+        trunk_in = self.net.combine_inputs(tuple(self.net.inputs[i](inputs[i]) for i in select_inputs))
 
-        next_hidden = None
+        out, next_hidden = run_recurrent(self.net.trunk, trunk_in, self.gru, hidden = hidden, reset = reset, mask = mask)
+
         if self.has_gru:
-            out, next_hidden = self.gru(out, hidden, reset = reset, mask = mask)
             out = self.to_action(out)
-        else:
-            assert not exists(hidden), '`hidden` passed to a non-recurrent actor'
 
         return (out, next_hidden) if return_hidden else out
 
@@ -892,13 +900,19 @@ def format_action_seq(actions: Tensor, num_discrete_actions: tuple[int, ...], dt
     assert actions.ndim == 3
     return actions
 
+def zero_hidden_on_done(hidden: Tensor | None, done: Tensor) -> Tensor | None:
+    if not exists(hidden):
+        return None
+    keep = ~done.to(device = hidden.device, dtype = torch.bool)
+    return einx.where('b, b ..., -> b ...', keep, hidden, 0.)
+
 class HiddenGRU(Module):
     def __init__(
         self,
         dim: int,
         dim_hidden: int | None = None,
         *,
-        residual: bool = True,
+        residual: bool = False,
         pre_norm: bool | None = None
     ):
         super().__init__()
@@ -916,10 +930,7 @@ class HiddenGRU(Module):
         return torch.zeros((batch_size, self.dim_hidden), device = device, dtype = dtype)
 
     def reset_hidden(self, hidden: Tensor | None, done: Tensor) -> Tensor | None:
-        if not exists(hidden):
-            return None
-        keep = ~done.to(device = hidden.device, dtype = torch.bool)
-        return einx.where('b, b ..., -> b ...', keep, hidden, 0.)
+        return zero_hidden_on_done(hidden, done)
 
     def forward(
         self,
@@ -972,15 +983,154 @@ class HiddenGRU(Module):
 
         return hidden
 
+# hidden-state recirculation - Mozer et al. (2026)
+
+class FiLM(Module):
+    def __init__(self, dim: int, dim_cond: int | None = None):
+        super().__init__()
+        dim_cond = default(dim_cond, dim)
+        self.norm = RMSNorm(dim_cond)
+        self.to_scale_shift = Linear(dim_cond, dim * 2)
+
+        torch.nn.init.zeros_(self.to_scale_shift.weight)
+        torch.nn.init.zeros_(self.to_scale_shift.bias)
+
+    def forward(self, x: Tensor, cond: Tensor) -> Tensor:
+        scale, shift = self.to_scale_shift(self.norm(cond)).chunk(2, dim = -1)
+        return x * (scale + 1.) + shift
+
+class Recirculate(Module):
+    def __init__(
+        self,
+        dim: int,
+        dim_hidden: int | None = None,
+        *,
+        transition: Module | Callable[[Tensor, Tensor], Tensor] | None = None,
+        gru: Module | None = None
+    ):
+        super().__init__()
+        self.gru = gru
+        self.dim_hidden = gru.dim_hidden if exists(gru) else default(dim_hidden, dim)
+        self.transition = default(transition, FiLM(dim, self.dim_hidden))
+
+    def init_hidden(self, batch_size: int, *, device = None, dtype = None) -> Tensor:
+        if exists(self.gru):
+            return self.gru.init_hidden(batch_size, device = device, dtype = dtype)
+
+        return torch.zeros((batch_size, self.dim_hidden), device = device, dtype = dtype)
+
+    def reset_hidden(self, hidden: Tensor | None, done: Tensor) -> Tensor | None:
+        if exists(self.gru):
+            return self.gru.reset_hidden(hidden, done)
+
+        return zero_hidden_on_done(hidden, done)
+
+    def forward(
+        self,
+        mlp: Module,
+        x: Tensor | tuple[Tensor, ...],
+        hidden: Tensor | None = None,
+        *,
+        reset: Tensor | None = None,
+        mask: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        if isinstance(x, (list, tuple)):
+            x = cat(x, dim = -1)
+
+        if exists(reset):
+            hidden = self.reset_hidden(hidden, reset)
+
+        batch = size(x, '[b] d')
+        prev_hidden = hidden if exists(hidden) else self.init_hidden(batch, device = x.device, dtype = x.dtype)
+        assert_shape(prev_hidden, 'b d', b = batch, d = self.dim_hidden)
+
+        # reinject previous hidden into initial mlp hidden
+
+        first_layer, *rest_layers = mlp.layers
+        embed = self.transition(first_layer(x), prev_hidden)
+
+        for layer in rest_layers:
+            embed = layer(embed)
+
+        if hasattr(mlp, 'final_norm'):
+            embed = mlp.final_norm(embed)
+
+        # optional post-mlp gru
+
+        if exists(self.gru):
+            return self.gru(embed, hidden, mask = mask)
+
+        next_hidden = embed
+
+        if exists(mask):
+            valid = mask.to(device = embed.device, dtype = torch.bool)
+            next_hidden = einx.where('b, b d, b d -> b d', valid, next_hidden, prev_hidden)
+
+        return embed, next_hidden
+
+    def scan(
+        self,
+        mlp: Module,
+        x: Tensor,                              # (b t d)
+        hidden: Tensor | None = None,
+        *,
+        mask: Tensor | None = None,             # (b t) bool
+        episode_starts: Tensor | None = None    # (b t) bool
+    ) -> Tensor | None:
+        seq_len = size(x, 'b [t] d')
+        if seq_len == 0:
+            return hidden
+
+        mask = pad_right_ndim_to(mask, 2) if exists(mask) else None
+        episode_starts = pad_right_ndim_to(episode_starts, 2) if exists(episode_starts) else None
+
+        for t in range(seq_len):
+            _, hidden = self(
+                mlp,
+                x[:, t],
+                hidden,
+                reset = episode_starts[:, t] if exists(episode_starts) else None,
+                mask = mask[:, t] if exists(mask) else None
+            )
+
+        return hidden
+
 def resolve_gru(
     gru: Module | bool | None,
     dim: int,
     *,
-    residual: bool = True
+    residual: bool = False,
+    recirculate: Module | Callable[[Tensor, Tensor], Tensor] | bool | None = None,
+    dim_initial: int | None = None
 ) -> Module | None:
-    if isinstance(gru, Module):
-        return gru
-    return HiddenGRU(dim, residual = residual) if gru else None
+    gru_module = gru if isinstance(gru, Module) else (HiddenGRU(dim, residual = residual) if gru else None)
+    recirculate = default(recirculate, exists(gru_module))
+
+    if not recirculate:
+        return gru_module
+
+    transition = None if recirculate is True else recirculate
+    assert not exists(transition) or callable(transition), '`recirculate` must be a bool, Module, or callable'
+
+    return Recirculate(default(dim_initial, dim), dim, transition = transition, gru = gru_module)
+
+def run_recurrent(
+    mlp: Module,
+    x: Tensor | tuple[Tensor, ...],
+    gru: Module | None,
+    *,
+    hidden: Tensor | None = None,
+    reset: Tensor | None = None,
+    mask: Tensor | None = None
+) -> tuple[Tensor, Tensor | None]:
+    if not exists(gru):
+        assert not exists(hidden), '`hidden` passed to a non-recurrent module'
+        return mlp(x), None
+
+    if isinstance(gru, Recirculate):
+        return gru(mlp, x, hidden, reset = reset, mask = mask)
+
+    return gru(mlp(x), hidden, reset = reset, mask = mask)
 
 def warmup_gru_hidden(
     gru: Module | None,
@@ -1009,12 +1159,17 @@ def warmup_gru_hidden(
 
     with (torch.no_grad() if detach else nullcontext()):
         exp = resolve_explorative_latent(seq_inputs, None, dim_explorative_latent)
-        flat_in = tuple(
-            repeat(tensor, 'b d -> (b t) d', t = seq_len) if tensor.ndim == 2 else rearrange(tensor, 'b t d -> (b t) d')
-            for tensor in compact(seq_inputs, actions, sim_context, past_step_context, exp)
-        )
-        embeds = rearrange(transition_mlp(flat_in), '(b t) d -> b t d', b = batch, t = seq_len)
-        next_hidden = gru.scan(embeds, hidden, mask = past_mask, episode_starts = episode_starts)
+
+        seq_in = cat([
+            repeat(t, 'b d -> b n d', n = seq_len) if t.ndim == 2 else t
+            for t in compact(seq_inputs, actions, sim_context, past_step_context, exp)
+        ], dim = -1)
+
+        if isinstance(gru, Recirculate):
+            next_hidden = gru.scan(transition_mlp, seq_in, hidden, mask = past_mask, episode_starts = episode_starts)
+        else:
+            embeds = rearrange(transition_mlp(rearrange(seq_in, 'b t d -> (b t) d')), '(b t) d -> b t d', b = batch, t = seq_len)
+            next_hidden = gru.scan(embeds, hidden, mask = past_mask, episode_starts = episode_starts)
 
     return tree_map_detach(next_hidden) if detach else next_hidden
 
@@ -1157,7 +1312,8 @@ class WorldModel(Module):
         physics_reg_weight: float = 0.,
         sim_context_dropout: float = 0.,
         use_gru: Module | bool = False,
-        gru_residual: bool = True
+        gru_residual: bool = False,
+        recirculate: Module | Callable[[Tensor, Tensor], Tensor] | bool | None = None
     ):
         super().__init__()
         assert len(dim_hiddens) > 0
@@ -1208,8 +1364,8 @@ class WorldModel(Module):
         self.to_contact_pred = Linear(dim_embed, num_contacts) if num_contacts > 0 else None
         self.has_neural_heads = any(exists(h) for h in (self.to_state_pred, self.to_physics_pred, self.to_reward_pred, self.to_terminal_pred, self.to_contact_pred))
 
-        assert not (use_gru and not self.has_neural_heads), '`use_gru` requires at least one neural prediction head'
-        self.gru = resolve_gru(use_gru, dim_embed, residual = gru_residual)
+        assert not ((use_gru or recirculate) and not self.has_neural_heads), '`use_gru` / `recirculate` requires at least one neural prediction head'
+        self.gru = resolve_gru(use_gru, dim_embed, residual = gru_residual, recirculate = recirculate, dim_initial = dim_hiddens[0])
         self.has_gru = exists(self.gru)
 
         self.pred_reward = pred_reward
@@ -1489,13 +1645,17 @@ class WorldModel(Module):
         if apply_jac_reg and not norm_state.requires_grad:
             norm_state = norm_state.detach().requires_grad_(True)
 
-        embed = self.transition_mlp(compact(norm_state, action, sim_context, step_context, explorative_latent)) if self.has_neural_heads else None
-
-        next_hidden = None
-        if self.has_gru:
-            embed, next_hidden = self.gru(embed, hidden, reset = reset)
+        if self.has_neural_heads:
+            embed, next_hidden = run_recurrent(
+                self.transition_mlp,
+                compact(norm_state, action, sim_context, step_context, explorative_latent),
+                self.gru,
+                hidden = hidden,
+                reset = reset
+            )
         else:
             assert not exists(hidden), '`hidden` passed to a non-recurrent world model'
+            embed, next_hidden = None, None
 
         # physics prior - Xing et al. (2026)
 

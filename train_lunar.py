@@ -348,6 +348,11 @@ def main(
     state_loss_weight = 150.,
     wm_rollout_loss_decay = 0.8,
     wm_state_noise_scale = 0.005,
+    use_gru = False,
+    gru_residual = False,
+    recirculate: bool | None = None,
+    wm_warmup_len: int | None = None,
+    detach_wm_warmup = False,
     use_latent_wm = False,
     dim_latent = 32,
     latent_ema_decay = 0.99,
@@ -387,7 +392,7 @@ def main(
     is_discrete = isinstance(envs[0].action_space, gym.spaces.Discrete)
     dim_state = int(envs[0].observation_space.shape[0])
 
-    default_dir = './results_lunar_latent' if use_latent_wm else ('./results_lunar_discrete' if is_discrete else './results_lunar')
+    default_dir = './results_lunar_latent' if use_latent_wm else ('./results_lunar_recirculate' if (use_gru or recirculate) else ('./results_lunar_discrete' if is_discrete else './results_lunar'))
     out_dir = default(out_dir, default_dir)
     out_path = Path(out_dir)
     out_path.mkdir(parents = True, exist_ok = True)
@@ -430,7 +435,10 @@ def main(
         num_explorative_rollouts = wm_k,
         dim_explorative_latent = active_wm_latent_dim,
         explorative_latent_scale = wm_explorative_latent_scale,
-        antithetic_explorative_latent = wm_antithetic_explorative_latent
+        antithetic_explorative_latent = wm_antithetic_explorative_latent,
+        use_gru = use_gru,
+        gru_residual = gru_residual,
+        recirculate = recirculate
     )
 
     if use_latent_wm:
@@ -506,6 +514,8 @@ def main(
     )
 
     prefix_len = max(obs_window - 1, action_window)
+    wm_warmup_steps = default(wm_warmup_len, 4) if world_model.has_gru else 0
+    imag_prefix_len = max(prefix_len, wm_warmup_steps)
     absorbing_steps = wm_horizon - 1
     real_only = dict(is_real = True)
     real_starts = dict(is_real = True, is_first = True)
@@ -594,21 +604,70 @@ def main(
         reward_scale = tensor(max(r_stats.rms, 1e-2) if r_stats.count >= 64 else 1., dtype = torch.float32, device = device)
 
         for _ in range(num_updates):
-            batch = buffer.sample(
-                batch_size,
-                horizon = wm_horizon,
-                mixture = recent_mixture,
-                to_named_tuple = ('state', 'action', 'next_state', 'terminal', 'reward'),
-                device = device
-            )
+            rollout_kwargs = dict()
+
+            if wm_warmup_steps > 0:
+                starts = buffer.sample(
+                    max(1, batch_size // 10),
+                    horizon = wm_horizon,
+                    filter_fields = real_starts,
+                    window_filter_mode = 'start',
+                    allow_empty = True,
+                    to_named_tuple = ('state', 'action', 'next_state', 'terminal', 'reward'),
+                    device = device
+                )
+                n_starts = size(starts.state, '[b] ...') if exists(starts) else 0
+                n_mid = batch_size - n_starts
+
+                mid = buffer.sample(
+                    n_mid,
+                    horizon = wm_warmup_steps + wm_horizon,
+                    mixture = recent_mixture,
+                    to_named_tuple = ('state', 'action', 'next_state', 'terminal', 'reward'),
+                    device = device
+                )
+
+                past_states, past_actions = mid.state[:, :wm_warmup_steps], mid.action[:, :wm_warmup_steps]
+                past_mask = torch.ones((n_mid, wm_warmup_steps), dtype = torch.bool, device = device)
+
+                s0 = mid.state[:, wm_warmup_steps]
+                actions, next_states = mid.action[:, wm_warmup_steps:], mid.next_state[:, wm_warmup_steps:]
+                terminals, rewards = mid.terminal[:, wm_warmup_steps:], mid.reward[:, wm_warmup_steps:]
+
+                if n_starts > 0:
+                    past_states = pad_right_at_dim(past_states, n_starts, dim = 0)
+                    past_actions = pad_right_at_dim(past_actions, n_starts, dim = 0)
+                    past_mask = pad_right_at_dim(past_mask, n_starts, dim = 0, value = False)
+                    s0 = cat((s0, starts.state[:, 0]), dim = 0)
+                    actions = cat((actions, starts.action), dim = 0)
+                    next_states = cat((next_states, starts.next_state), dim = 0)
+                    terminals = cat((terminals, starts.terminal), dim = 0)
+                    rewards = cat((rewards, starts.reward), dim = 0)
+
+                rollout_kwargs = dict(
+                    past_states = past_states,
+                    past_actions = past_actions,
+                    past_mask = past_mask,
+                    detach_warmup = detach_wm_warmup
+                )
+            else:
+                batch = buffer.sample(
+                    batch_size,
+                    horizon = wm_horizon,
+                    mixture = recent_mixture,
+                    to_named_tuple = ('state', 'action', 'next_state', 'terminal', 'reward'),
+                    device = device
+                )
+                s0, actions, next_states, terminals, rewards = batch.state[:, 0], batch.action, batch.next_state, batch.terminal, batch.reward
 
             wm_loss, _, _ = world_model.rollout(
-                batch.state[:, 0],
-                batch.action,
-                batch.next_state,
-                next_terminals = batch.terminal,
-                next_rewards = batch.reward / reward_scale,
-                explorative_latent_scale = latent_scale
+                s0,
+                actions,
+                next_states,
+                next_terminals = terminals,
+                next_rewards = rewards / reward_scale,
+                explorative_latent_scale = latent_scale,
+                **rollout_kwargs
             )
 
             world_model_opt.zero_grad()
@@ -674,13 +733,13 @@ def main(
 
         past_obs = past_actions = past_mask = None
 
-        if prefix_len > 0:
+        if imag_prefix_len > 0:
             starts = buffer.sample(max(1, batch_size // 32), filter_fields = real_starts, allow_empty = True, fields = ('state',), device = device)
             n_starts = size(starts['state'], '[b] ...') if exists(starts) else 0
 
             seed = buffer.sample(
                 batch_size - n_starts,
-                horizon = prefix_len + 1,
+                horizon = imag_prefix_len + 1,
                 filter_fields = real_only,
                 window_filter_mode = 'all',
                 mixture = recent_mixture,
@@ -689,7 +748,7 @@ def main(
             )
 
             initial_states, past_obs, past_actions = seed.state[:, -1], seed.state[:, :-1], seed.action[:, :-1]
-            past_mask = torch.ones((size(initial_states, '[b] ...'), prefix_len), dtype = torch.bool, device = device)
+            past_mask = torch.ones((size(initial_states, '[b] ...'), imag_prefix_len), dtype = torch.bool, device = device)
 
             if n_starts > 0:
                 initial_states = cat((initial_states, starts['state']), dim = 0)
@@ -710,8 +769,10 @@ def main(
         rollout = supermimic(
             initial_states,
             past_obs = past_obs,
+            past_states = past_obs[:, -wm_warmup_steps:] if wm_warmup_steps > 0 else None,
             past_actions = past_actions,
             past_mask = past_mask,
+            warmup_world_model_hidden = wm_warmup_steps > 0,
             num_rollout_timesteps = imagination_horizon,
             explorative_latent_scale = cur_latent_scale
         )
@@ -760,6 +821,9 @@ def main(
 
             suffix = format_tags(
                 (use_latent_wm, f'latent={dim_latent}'),
+                (use_gru, 'gru-res' if gru_residual else 'gru'),
+                (bool(default(recirculate, bool(use_gru))), 'recirculate'),
+                (wm_warmup_steps > 0, f'warm={wm_warmup_steps}'),
                 (wm_rollout_loss_decay < 1., f'rho={wm_rollout_loss_decay:g}'),
                 (wm_state_noise_scale > 0., f'noise={wm_state_noise_scale:g}'),
                 (prefix_len > 0, f'obs={obs_window}, act={action_window}, {history_pad_mode}'),

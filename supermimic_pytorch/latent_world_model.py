@@ -1,6 +1,7 @@
 from __future__ import annotations
 from collections import namedtuple
 from contextlib import nullcontext
+from typing import Callable
 
 import torch
 from torch import Tensor
@@ -36,6 +37,7 @@ from supermimic_pytorch.supermimic import (
     resolve_step_context,
     resolve_step_context_seq,
     rollout_step_weights,
+    run_recurrent,
     sample_explorative_latent,
     state_jacobian_hinge_loss,
     to_one_hot,
@@ -106,7 +108,8 @@ class LatentWorldModel(Module):
         state_normalizer: WelfordNormalizer | bool | None = None,
         sim_context_dropout: float = 0.,
         use_gru: Module | bool = False,
-        gru_residual: bool = True
+        gru_residual: bool = False,
+        recirculate: Module | Callable[[Tensor, Tensor], Tensor] | bool | None = None
     ):
         super().__init__()
         assert len(dim_hiddens) > 0
@@ -168,7 +171,7 @@ class LatentWorldModel(Module):
         # predictions
 
         dim_embed = last(dim_hiddens)
-        self.gru = resolve_gru(use_gru, dim_embed, residual = gru_residual)
+        self.gru = resolve_gru(use_gru, dim_embed, residual = gru_residual, recirculate = recirculate, dim_initial = dim_hiddens[0])
         self.has_gru = exists(self.gru)
 
         self.to_latent_pred = Linear(dim_embed, dim_latent)
@@ -471,13 +474,13 @@ class LatentWorldModel(Module):
         if apply_jac_reg and not latent.requires_grad:
             latent = latent.detach().requires_grad_(True)
 
-        embed = self.transition_mlp(compact(latent, action, sim_context, step_context, explorative_latent))
-
-        next_hidden = None
-        if self.has_gru:
-            embed, next_hidden = self.gru(embed, hidden, reset = reset)
-        else:
-            assert not exists(hidden), '`hidden` passed to a non-recurrent world model'
+        embed, next_hidden = run_recurrent(
+            self.transition_mlp,
+            compact(latent, action, sim_context, step_context, explorative_latent),
+            self.gru,
+            hidden = hidden,
+            reset = reset
+        )
 
         pred_latent = self.to_latent_pred(embed)
 
