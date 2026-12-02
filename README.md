@@ -106,6 +106,16 @@ $ uv run train_unitree_dog.py
 
 <img src="./assets/go2/go2_convergence.png" width="500px"></img>
 
+[MicroDuck](https://github.com/pollen-robotics/microduck) bipedal experiment - learns a walking gait from scratch (no reference mocap, CPG, or phase clock) with a deployable proprioceptive actor, converging in ~5 minutes (~80k env steps)
+
+```bash
+$ uv run train_microduck.py
+```
+
+<a href="./assets/microduck/microduck_supermimic.mp4"><img src="./assets/microduck/microduck_supermimic.webp" width="500px"></img></a>
+
+<img src="./assets/microduck/microduck_convergence.png" width="700px"></img>
+
 ## Citations
 
 ```bibtex
