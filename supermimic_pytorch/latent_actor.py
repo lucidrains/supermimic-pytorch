@@ -16,6 +16,7 @@ from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
 from supermimic_pytorch.supermimic import (
     HistoryWindow,
     State,
+    StructuredActor,
     default,
     exists,
     flatten_state,
@@ -51,9 +52,7 @@ def latent_uniformity_loss(
 
 # motion encoder + latent-conditioned motor policy
 
-class LatentMotionActor(Module):
-    structured_input = True
-
+class LatentMotionActor(StructuredActor):
     def __init__(
         self,
         *,
@@ -211,9 +210,7 @@ class LatentMotionActor(Module):
 
 # portable deployment & stage-2 wrapper around LatentMotionActor
 
-class LatentPolicy(Module):
-    structured_input = True
-
+class LatentPolicy(StructuredActor):
     def __init__(
         self,
         actor: LatentMotionActor,

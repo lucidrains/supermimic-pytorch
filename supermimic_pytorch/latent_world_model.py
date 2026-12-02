@@ -33,6 +33,8 @@ from supermimic_pytorch.supermimic import (
     resolve_gru,
     resolve_normalizer,
     resolve_sim_context,
+    resolve_step_context,
+    resolve_step_context_seq,
     rollout_step_weights,
     sample_explorative_latent,
     state_jacobian_hinge_loss,
@@ -64,6 +66,9 @@ Losses = namedtuple('Losses', ('state', 'latent', 'recon', 'terminal', 'reward',
 # latent world model
 
 class LatentWorldModel(Module):
+    is_latent = True
+    structured_input = False
+
     def __init__(
         self,
         *,
@@ -72,6 +77,7 @@ class LatentWorldModel(Module):
         dim_action: int | None = None,
         num_discrete_actions: int | tuple[int, ...] | None = None,
         dim_sim_context = 33,
+        dim_step_context: int = 0,
         dim_latent = 128,
         dim_hiddens = (2048, 2048, 2048),
         activation: Module = GELU(),
@@ -104,6 +110,7 @@ class LatentWorldModel(Module):
     ):
         super().__init__()
         assert len(dim_hiddens) > 0
+        assert dim_step_context >= 0
         assert num_contacts >= 0 and contact_loss_weight >= 0.
         assert 0. < rollout_loss_decay <= 1., '`rollout_loss_decay` must be in (0, 1]'
         assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
@@ -154,7 +161,7 @@ class LatentWorldModel(Module):
 
         # latent transition backbone
 
-        dim_in = dim_latent + dim_action + dim_sim_context + dim_explorative_latent
+        dim_in = dim_latent + dim_action + dim_sim_context + dim_step_context + dim_explorative_latent
 
         self.transition_mlp = mlp_klass(dim_in, *dim_hiddens, activation = activation, activate_last = True)
 
@@ -184,6 +191,8 @@ class LatentWorldModel(Module):
 
         self.dim_sim_context = dim_sim_context
         self.has_sim_context = dim_sim_context > 0
+        self.dim_step_context = dim_step_context
+        self.has_step_context = dim_step_context > 0
         self.sim_context_dropout = float(sim_context_dropout)
         self.null_sim_context = Parameter(torch.zeros(dim_sim_context)) if (self.has_sim_context and sim_context_dropout > 0.) else None
         self.pred_residual_latent = pred_residual_latent
@@ -263,6 +272,7 @@ class LatentWorldModel(Module):
         past_actions: Tensor,
         sim_context: Tensor | None = None,
         *,
+        past_step_context: State | None = None,
         past_mask: Tensor | None = None,
         episode_starts: Tensor | None = None,
         hidden: Tensor | None = None,
@@ -274,13 +284,14 @@ class LatentWorldModel(Module):
             self.state_normalizer.init_stats(past_states)
         flat = ensure_seq(flatten_state(past_states))
         sim_context = self.resolve_sim_context(flat, sim_context, apply_dropout = False)
+        past_step_context = resolve_step_context_seq(flat, past_step_context, self.dim_step_context, size(flat, 'b [t] d'))
         b, t = shape(flat, '[b t] d')
         with (torch.no_grad() if detach else nullcontext()):
             latents = rearrange(self.encode(rearrange(flat, 'b t d -> (b t) d')), '(b t) d -> b t d', b = b, t = t)
         return warmup_gru_hidden(
             self.gru, self.transition_mlp, latents, past_actions, self.num_discrete_actions, sim_context,
-            dim_explorative_latent = self.dim_explorative_latent, past_mask = past_mask,
-            episode_starts = episode_starts, hidden = hidden, detach = detach
+            past_step_context = past_step_context, dim_explorative_latent = self.dim_explorative_latent,
+            past_mask = past_mask, episode_starts = episode_starts, hidden = hidden, detach = detach
         )
 
     def rollout(
@@ -293,10 +304,12 @@ class LatentWorldModel(Module):
         next_rewards: Tensor | None = None,      # (b time ...)
         next_contacts: Tensor | None = None,     # (b time num_contacts)
         *,
+        step_context: State | None = None,       # (b time dim_step_context) or dict
         contact_mask: Tensor | None = None,      # (b,), (b time), or (b time num_contacts)
         hidden: Tensor | None = None,
         past_states: State | None = None,
         past_actions: Tensor | None = None,
+        past_step_context: State | None = None,
         past_mask: Tensor | None = None,
         past_episode_starts: Tensor | None = None,
         episode_starts: Tensor | None = None,
@@ -329,13 +342,14 @@ class LatentWorldModel(Module):
         state, inverse_state = flatten_state_with_inverse(state)
         next_states = flatten_state(next_states, match = inverse_state)
         sim_context = self.resolve_sim_context(state, sim_context)
+        step_context = resolve_step_context_seq(state, step_context, self.dim_step_context, num_steps)
 
         if self.has_gru and exists(past_states):
             assert exists(past_actions), '`past_actions` required when `past_states` is passed'
             hidden = self.warmup_hidden(
                 past_states, past_actions, sim_context,
-                past_mask = past_mask, episode_starts = past_episode_starts,
-                hidden = hidden, detach = detach_warmup
+                past_step_context = past_step_context, past_mask = past_mask,
+                episode_starts = past_episode_starts, hidden = hidden, detach = detach_warmup
             )
         elif not self.has_gru:
             assert not exists(hidden), '`hidden` passed to a non-recurrent world model'
@@ -348,8 +362,8 @@ class LatentWorldModel(Module):
         if exists(episode_starts):
             assert_shape(episode_starts, 'b n', b = orig_batch, n = num_steps)
 
-        state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts = repeat_batch(
-            (state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts),
+        state, actions, next_states, sim_context, step_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts = repeat_batch(
+            (state, actions, next_states, sim_context, step_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts),
             k
         )
 
@@ -380,6 +394,7 @@ class LatentWorldModel(Module):
             action = actions[:, time_index]
             next_state = next_states[:, time_index]
 
+            cur_step_context = step_context[:, time_index] if exists(step_context) else None
             next_terminal = next_terminals[:, time_index] if exists(next_terminals) else None
             next_reward = next_rewards[:, time_index] if exists(next_rewards) else None
             next_contact = next_contacts[:, time_index] if exists(next_contacts) else None
@@ -395,6 +410,7 @@ class LatentWorldModel(Module):
                 next_state,
                 next_terminal,
                 next_reward,
+                step_context = cur_step_context,
                 next_contacts = next_contact,
                 contact_mask = step_contact_mask,
                 explorative_latent = explorative_latent,
@@ -427,6 +443,7 @@ class LatentWorldModel(Module):
         next_reward: Tensor | None = None,
         inverse_state = None,
         *,
+        step_context: State | None = None,
         next_contacts: Tensor | None = None,
         contact_mask: Tensor | None = None,
         explorative_latent: Tensor | None = None,
@@ -443,6 +460,7 @@ class LatentWorldModel(Module):
 
         assert action.ndim == 2, 'use `rollout` for a rollout loss'
         sim_context = self.resolve_sim_context(latent, sim_context, apply_dropout = apply_sim_context_dropout)
+        step_context = resolve_step_context(latent, step_context, self.dim_step_context)
 
         explorative_latent = resolve_explorative_latent(latent, explorative_latent, self.dim_explorative_latent)
 
@@ -453,7 +471,7 @@ class LatentWorldModel(Module):
         if apply_jac_reg and not latent.requires_grad:
             latent = latent.detach().requires_grad_(True)
 
-        embed = self.transition_mlp(compact(latent, action, sim_context, explorative_latent))
+        embed = self.transition_mlp(compact(latent, action, sim_context, step_context, explorative_latent))
 
         next_hidden = None
         if self.has_gru:
@@ -568,6 +586,7 @@ class LatentWorldModel(Module):
         next_reward: Tensor | None = None,
         next_contacts: Tensor | None = None,
         *,
+        step_context: State | None = None,      # (b dim_step_context) or dict
         contact_mask: Tensor | None = None,
         explorative_latent: Tensor | None = None,
         jacobian_reg_weight: float | None = None,
@@ -597,6 +616,7 @@ class LatentWorldModel(Module):
             next_terminal,
             next_reward,
             inverse_state = inverse_state,
+            step_context = step_context,
             next_contacts = next_contacts,
             contact_mask = contact_mask,
             explorative_latent = explorative_latent,

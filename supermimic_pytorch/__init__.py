@@ -8,6 +8,7 @@ from supermimic_pytorch.supermimic import (
     HiddenGRU,
     LagrangianPrior,
     Actor,
+    StructuredActor,
     HumanoidActor,
     Critic,
     SuperMimic,

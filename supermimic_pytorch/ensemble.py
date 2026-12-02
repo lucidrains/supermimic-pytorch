@@ -31,11 +31,8 @@ def maybe_bootstrap(enabled: bool, batch: int, device, *trees):
     idx = torch.randint(0, batch, (batch,), device = device)
     return tuple(tree_map_tensor(lambda t: t[idx], tree) if exists(tree) else None for tree in trees)
 
-def has_gru(module: Module) -> bool:
-    return getattr(module, 'has_gru', False)
-
 def gru_kwargs(member, hidden, return_hidden, **extra):
-    if has_gru(member):
+    if member.has_gru:
         return dict(hidden = hidden, return_hidden = return_hidden, **extra)
     assert not exists(hidden), '`hidden` passed to a non-recurrent world model member'
     return dict()
@@ -43,6 +40,8 @@ def gru_kwargs(member, hidden, return_hidden, **extra):
 # ensemble world model - Yu et al. (2020, MOPO); Li, Krause & Hutter (2026, RWM-U)
 
 class WorldModelEnsemble(Module):
+    is_latent = False
+
     def __init__(
         self,
         world_models: Sequence[Module] | Callable[[], Module],
@@ -79,9 +78,13 @@ class WorldModelEnsemble(Module):
         self.dim_action = first.dim_action
         self.num_discrete_actions = first.num_discrete_actions
         self.has_discrete_actions = first.has_discrete_actions
+        self.dim_step_context = first.dim_step_context
+        self.has_step_context = self.dim_step_context > 0
         self.dim_explorative_latent = first.dim_explorative_latent
         self.num_contacts = first.num_contacts
-        self.has_gru = any(has_gru(m) for m in self.members)
+        self.structured_input = first.structured_input
+        self.state_normalizer = None
+        self.has_gru = any(member.has_gru for member in self.members)
 
     def unpack_hidden(self, hidden):
         if not exists(hidden):
@@ -90,15 +93,15 @@ class WorldModelEnsemble(Module):
         return list(hidden)
 
     def init_hidden(self, batch_size: int, *, device = None, dtype = None):
-        return [m.init_hidden(batch_size, device = device, dtype = dtype) if has_gru(m) else None for m in self.members] if self.has_gru else None
+        return [member.init_hidden(batch_size, device = device, dtype = dtype) if member.has_gru else None for member in self.members] if self.has_gru else None
 
     def reset_hidden(self, hidden, done: Tensor):
-        return [m.reset_hidden(h, done) if has_gru(m) else None for m, h in zip(self.members, self.unpack_hidden(hidden))] if exists(hidden) else None
+        return [member.reset_hidden(h, done) if member.has_gru else None for member, h in zip(self.members, self.unpack_hidden(hidden))] if exists(hidden) else None
 
     def warmup_hidden(self, past_states: State, past_actions: Tensor, sim_context: Tensor | None = None, *, hidden = None, **kwargs):
         if not self.has_gru:
             return None
-        return [m.warmup_hidden(past_states, past_actions, sim_context, hidden = h, **kwargs) if has_gru(m) else None for m, h in zip(self.members, self.unpack_hidden(hidden))]
+        return [member.warmup_hidden(past_states, past_actions, sim_context, hidden = h, **kwargs) if member.has_gru else None for member, h in zip(self.members, self.unpack_hidden(hidden))]
 
     @torch.no_grad()
     def update_ema(self):
@@ -140,10 +143,12 @@ class WorldModelEnsemble(Module):
         next_rewards: Tensor | None = None,
         next_contacts: Tensor | None = None,
         *,
+        step_context: State | None = None,
         contact_mask: Tensor | None = None,
         hidden = None,
         past_states: State | None = None,
         past_actions: Tensor | None = None,
+        past_step_context: State | None = None,
         past_mask: Tensor | None = None,
         past_episode_starts: Tensor | None = None,
         episode_starts: Tensor | None = None,
@@ -157,13 +162,13 @@ class WorldModelEnsemble(Module):
         member_losses, member_preds, member_step_losses, next_hiddens = [], [], [], []
 
         for member, m_h in zip(self.members, self.unpack_hidden(hidden)):
-            m_s, m_a, m_ns, m_ctx, m_nt, m_nr, m_nc, m_cm, m_h, m_ps, m_pa, m_pm, m_pes, m_es = maybe_bootstrap(
+            m_s, m_a, m_ns, m_ctx, m_sc, m_nt, m_nr, m_nc, m_cm, m_h, m_ps, m_pa, m_psc, m_pm, m_pes, m_es = maybe_bootstrap(
                 use_bootstrap, batch, device,
-                state, actions, next_states, sim_context, next_terminals, next_rewards, next_contacts, contact_mask,
-                m_h, past_states, past_actions, past_mask, past_episode_starts, episode_starts
+                state, actions, next_states, sim_context, step_context, next_terminals, next_rewards, next_contacts, contact_mask,
+                m_h, past_states, past_actions, past_step_context, past_mask, past_episode_starts, episode_starts
             )
-            gru_kw = gru_kwargs(member, m_h, return_hidden, past_states = m_ps, past_actions = m_pa, past_mask = m_pm, past_episode_starts = m_pes, episode_starts = m_es)
-            res = member.rollout(m_s, m_a, m_ns, sim_context = m_ctx, next_terminals = m_nt, next_rewards = m_nr, next_contacts = m_nc, contact_mask = m_cm, **kwargs, **gru_kw)
+            gru_kw = gru_kwargs(member, m_h, return_hidden, past_states = m_ps, past_actions = m_pa, past_step_context = m_psc, past_mask = m_pm, past_episode_starts = m_pes, episode_starts = m_es)
+            res = member.rollout(m_s, m_a, m_ns, sim_context = m_ctx, next_terminals = m_nt, next_rewards = m_nr, next_contacts = m_nc, step_context = m_sc, contact_mask = m_cm, **kwargs, **gru_kw)
             loss, preds, losses, m_nh = res if (gru_kw and return_hidden) else (*res, None)
             member_losses.append(loss)
             member_preds.append(preds)
@@ -183,6 +188,7 @@ class WorldModelEnsemble(Module):
         next_reward: Tensor | None = None,
         next_contacts: Tensor | None = None,
         *,
+        step_context: State | None = None,
         contact_mask: Tensor | None = None,
         hidden = None,
         reset: Tensor | None = None,
@@ -200,12 +206,12 @@ class WorldModelEnsemble(Module):
             member_losses, preds, losses_list, next_hiddens = [], [], [], []
 
             for member, m_h in zip(self.members, hiddens):
-                m_s, m_a, m_ctx, m_ns, m_nt, m_nr, m_nc, m_cm, m_h, m_rst = maybe_bootstrap(
+                m_s, m_a, m_ctx, m_sc, m_ns, m_nt, m_nr, m_nc, m_cm, m_h, m_rst = maybe_bootstrap(
                     use_bootstrap, batch, device,
-                    state, action, sim_context, next_state, next_terminal, next_reward, next_contacts, contact_mask, m_h, reset
+                    state, action, sim_context, step_context, next_state, next_terminal, next_reward, next_contacts, contact_mask, m_h, reset
                 )
                 gru_kw = gru_kwargs(member, m_h, return_hidden, reset = m_rst)
-                res = member(m_s, m_a, m_ctx, m_ns, m_nt, m_nr, m_nc, contact_mask = m_cm, **kwargs, **gru_kw)
+                res = member(m_s, m_a, m_ctx, m_ns, m_nt, m_nr, m_nc, step_context = m_sc, contact_mask = m_cm, **kwargs, **gru_kw)
                 loss, pred, losses, m_nh = res if (gru_kw and return_hidden) else (*res, None)
                 member_losses.append(loss)
                 preds.append(pred)
@@ -222,7 +228,7 @@ class WorldModelEnsemble(Module):
 
         if exists(random_idx) and not (return_hidden and self.has_gru):
             member, m_h = self.members[random_idx], hiddens[random_idx]
-            pred = member(state, action, sim_context, **kwargs, **gru_kwargs(member, m_h, False, reset = reset))
+            pred = member(state, action, sim_context, step_context = step_context, **kwargs, **gru_kwargs(member, m_h, False, reset = reset))
             out = EnsemblePredictions(pred.state, pred.terminal, pred.reward, None, None, None, pred.contacts)
             return (out, [None] * self.num_members) if return_hidden else out
 
@@ -230,7 +236,7 @@ class WorldModelEnsemble(Module):
         for i, (member, m_h) in enumerate(zip(self.members, hiddens)):
             gru_kw = gru_kwargs(member, m_h, return_hidden, reset = reset)
             with (torch.no_grad() if (exists(random_idx) and i != random_idx) else nullcontext()):
-                res = member(state, action, sim_context, **kwargs, **gru_kw)
+                res = member(state, action, sim_context, step_context = step_context, **kwargs, **gru_kw)
             m_pred, m_nh = res if (gru_kw and return_hidden) else (res, None)
             preds.append(m_pred)
             next_hiddens.append(m_nh)

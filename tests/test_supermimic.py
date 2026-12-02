@@ -1,6 +1,7 @@
 import pytest
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from einops import rearrange, repeat
 from x_mlps_pytorch import MLP
@@ -8,12 +9,16 @@ from torch_einops_utils import tree_map_tensor
 
 from supermimic_pytorch import (
     WorldModel,
+    LatentWorldModel,
+    WorldModelEnsemble,
     LagrangianPrior,
     Actor,
+    StructuredActor,
     HumanoidActor,
     Critic,
     SuperMimic,
     HistoryWindow,
+    WelfordNormalizer,
     action_smoothness_penalty
 )
 
@@ -1232,9 +1237,8 @@ def test_lagrangian_prior_and_custom_physics_prior():
 
     # 3. Arbitrary custom physics prior (pure callable, no physics_params) + structured dict state across forward, rollout & SuperMimic
     class DictKinematicPrior(nn.Module):
-        structured_input = True
-        def forward(self, s, a, sim_context = None):
-            return dict(pos = s['pos'] + 0.05 * s['vel'], vel = s['vel'] + 0.05 * a)
+        def forward(self, state, action, sim_context = None):
+            return dict(pos = state['pos'] + 0.05 * state['vel'], vel = state['vel'] + 0.05 * action)
 
     wm_dict = WorldModel(
         dim_state = 4,
@@ -1243,7 +1247,8 @@ def test_lagrangian_prior_and_custom_physics_prior():
         dim_hiddens = (16,),
         pred_residual_state = True,
         pred_terminal = False,
-        physics_prior = DictKinematicPrior()
+        physics_prior = DictKinematicPrior(),
+        structured_physics_prior = True
     )
     s_dict = dict(pos = torch.randn(3, 2), vel = torch.randn(3, 2))
     a_dict = torch.randn(3, 2)
@@ -1296,3 +1301,234 @@ def test_lagrangian_prior_and_custom_physics_prior():
         loss.backward()
         opt.step()
     assert loss.item() < init_loss.item() * 0.1
+
+def test_step_context_and_wm_action_fn():
+    batch_size = 4
+    num_steps = 4
+    dim_state = 8
+    dim_action = 4
+    dim_step_context = 6
+
+    seen_executed_actions = []
+    seen_past_residuals = []
+
+    class RecordingPrior(nn.Module):
+        def forward(self, state, action):
+            seen_executed_actions.append(action.detach().clone())
+            return state + F.pad(action, (0, dim_state - dim_action))
+
+    class ResidualActor(StructuredActor):
+        def __init__(self):
+            super().__init__()
+            self.net = MLP(dim_state + dim_action, 16, dim_action)
+
+        def forward(self, obs, goal = None, command = None, past_action = None):
+            seen_past_residuals.append(past_action[:, 0].detach().clone())
+            return self.net(torch.cat((obs, past_action[:, 0]), dim = -1))
+
+    world_model = WorldModel(
+        dim_state = dim_state,
+        dim_action = dim_action,
+        dim_sim_context = 0,
+        dim_step_context = dim_step_context,
+        dim_hiddens = (16,),
+        pred_terminal = False,
+        physics_prior = RecordingPrior(),
+        use_gru = True
+    )
+
+    state = torch.randn(batch_size, dim_state)
+    logged_actions = torch.randn(batch_size, num_steps, dim_action)
+    next_states = torch.randn(batch_size, num_steps, dim_state)
+    step_context = dict(wrist = torch.randn(batch_size, num_steps, 4), wrench = torch.randn(batch_size, num_steps, 2))
+    past_step_context = dict(wrist = torch.randn(batch_size, 2, 4), wrench = torch.randn(batch_size, 2, 2))
+
+    wm_loss, _, _ = world_model.rollout(
+        state, logged_actions, next_states,
+        step_context = step_context,
+        past_states = torch.randn(batch_size, 2, dim_state),
+        past_actions = torch.randn(batch_size, 2, dim_action),
+        past_step_context = past_step_context
+    )
+    wm_loss.backward()
+    assert has_nonzero_grads(world_model)
+
+    # guard checks
+    with pytest.raises(AssertionError):
+        world_model(state, logged_actions[:, 0])
+    with pytest.raises(AssertionError):
+        WorldModel(dim_state = dim_state, dim_action = dim_action, dim_sim_context = 0, dim_hiddens = (16,))(
+            state, logged_actions[:, 0], step_context = torch.randn(batch_size, dim_step_context)
+        )
+
+    # wm_action_fn transforms action for world_model while preserving raw residual in action_history & rollout.actions
+    seen_executed_actions.clear()
+    base_targets = torch.randn(batch_size, num_steps, dim_action) * 4.0
+    past_residuals = torch.randn(batch_size, 1, dim_action)
+
+    actor = ResidualActor()
+    supermimic = SuperMimic(
+        actor = actor,
+        world_model = world_model,
+        action_history = 1,
+        wm_action_fn = lambda residual_action, *, reference, **_: reference['base_targets'] + residual_action,
+        reward_fn = lambda next_state_seq, references, **_: -next_state_seq.square().mean(dim = -1)
+    )
+
+    rollout = supermimic(
+        state,
+        step_context = step_context,
+        references = dict(base_targets = base_targets),
+        past_actions = past_residuals,
+        num_rollout_timesteps = num_steps
+    )
+    assert torch.allclose(torch.stack(seen_executed_actions, dim = 1), base_targets + rollout.actions, atol = 1e-6)
+    assert torch.allclose(seen_past_residuals[0], past_residuals[:, 0])
+    assert torch.allclose(seen_past_residuals[1], rollout.actions[:, 0])
+
+    supermimic.actor_loss(rollout.rewards).backward()
+    assert has_nonzero_grads(actor)
+
+    # LatentWorldModel & WorldModelEnsemble also accept step_context
+    flat_step_ctx = torch.randn(batch_size, num_steps, dim_step_context)
+    latent_wm = LatentWorldModel(
+        state_encoder = MLP(dim_state, 16, 6),
+        state_decoder = MLP(6, 16, dim_state),
+        dim_action = dim_action,
+        dim_sim_context = 0,
+        dim_step_context = dim_step_context,
+        dim_latent = 6,
+        dim_hiddens = (16,),
+        pred_terminal = False
+    )
+    latent_wm.rollout(state, logged_actions, next_states, step_context = flat_step_ctx)[0].backward()
+    assert has_nonzero_grads(latent_wm.to_latent_pred)
+
+    ensemble = WorldModelEnsemble(
+        lambda: WorldModel(dim_state = dim_state, dim_action = dim_action, dim_sim_context = 0, dim_step_context = dim_step_context, dim_hiddens = (16,), pred_terminal = False),
+        num_members = 2
+    )
+    ensemble.rollout(state, logged_actions, next_states, step_context = flat_step_ctx)[0].backward()
+    assert all(has_nonzero_grads(member) for member in ensemble.members)
+
+def test_dex_mimic_anything_teleop():
+    batch_size = 4
+    wm_window = 4
+    imag_horizon = 6
+    num_objects = 34
+    num_joints = 20
+    dim_physics_context = 12
+    dim_object_embed = 8
+    dim_sim_context = dim_physics_context + dim_object_embed
+    dim_step_context = 18  # wrist motion (12) + object wrench (6)
+    dim_state = num_joints + num_joints + 3 + 6 + 6  # finger q/dq + obj pos/rot6d/vel = 55
+
+    object_embeddings = nn.Embedding(num_objects, dim_object_embed)
+
+    world_model = WorldModel(
+        dim_state = dim_state,
+        dim_action = num_joints,
+        dim_sim_context = dim_sim_context,
+        dim_step_context = dim_step_context,
+        dim_hiddens = (64, 64),
+        state_normalizer = WelfordNormalizer(),
+        num_contacts = 1
+    )
+
+    actor = MLP(dim_state + num_joints + num_joints + 3, 64, num_joints, activation = nn.GELU())
+    critic = Critic(dim_state = dim_state, dim_goal = num_joints + 3, dim_sim_context = dim_sim_context, dim_hiddens = (64, 32))
+
+    def apply_teleop_residual(residual_action, *, reference, **_):
+        return reference['teleop_joint_targets'] + residual_action * reference['teleop_action_mask']
+
+    supermimic = SuperMimic(
+        actor = actor,
+        world_model = world_model,
+        critic = critic,
+        action_history = 1,
+        wm_action_fn = apply_teleop_residual
+    )
+
+    # 1. fit world model + object embeddings on executed targets & per-step wrist/wrench context
+    object_ids = torch.randint(0, num_objects, (batch_size,))
+    physics_context = torch.randn(batch_size, dim_physics_context)
+    sim_context = torch.cat((physics_context, object_embeddings(object_ids)), dim = -1)
+
+    initial_state = torch.randn(batch_size, dim_state)
+    logged_step_context = dict(
+        teleop_wrist_motion = torch.randn(batch_size, wm_window, 12),
+        object_wrench = torch.randn(batch_size, wm_window, 6)
+    )
+
+    wm_loss, _, _ = world_model.rollout(
+        initial_state,
+        torch.randn(batch_size, wm_window, num_joints),
+        torch.randn(batch_size, wm_window, dim_state),
+        sim_context = sim_context,
+        step_context = logged_step_context,
+        next_terminals = torch.zeros(batch_size, wm_window),
+        next_contacts = torch.randint(0, 2, (batch_size, wm_window, 1)).float()
+    )
+    wm_loss.backward()
+    assert has_nonzero_grads(world_model) and object_embeddings.weight.grad.abs().sum() > 0
+
+    # 2. imagine through frozen world model; policy learns residual corrections on top of teleop targets
+    object_embeddings.zero_grad()
+    world_model.zero_grad()
+
+    detached_sim_context = torch.cat((physics_context, object_embeddings(object_ids).detach()), dim = -1)
+    teleop_joint_targets = torch.randn(batch_size, imag_horizon, num_joints)
+    teleop_action_mask = (torch.rand(batch_size, imag_horizon, num_joints) > 0.15).float()
+    ref_obj_pos = torch.randn(batch_size, imag_horizon, 3)
+    interaction_labels = torch.randint(0, 2, (batch_size, imag_horizon)).float()
+
+    rollout = supermimic(
+        initial_state,
+        sim_context = detached_sim_context,
+        step_context = dict(
+            teleop_wrist_motion = torch.randn(batch_size, imag_horizon, 12),
+            object_wrench = torch.randn(batch_size, imag_horizon, 6)
+        ),
+        actor_goals = torch.cat((teleop_joint_targets, ref_obj_pos), dim = -1),
+        references = dict(
+            teleop_joint_targets = teleop_joint_targets,
+            teleop_action_mask = teleop_action_mask
+        ),
+        past_actions = torch.randn(batch_size, 2, num_joints),
+        num_rollout_timesteps = imag_horizon
+    )
+
+    # contact-gated object tracking + hand tracking + 1st/2nd-order smoothness
+    next_states = rollout.states[:, 1:]
+    contact_probs = rearrange(rollout.contacts, 'b t 1 -> b t')
+    interaction_gate = interaction_labels * contact_probs
+    obj_reward = 2.0 * torch.exp(-(next_states[..., 40:43] - ref_obj_pos).square().sum(dim = -1) / (0.05 ** 2))
+    hand_reward = (3.0 + 3.0 * (1.0 - interaction_labels)) * torch.exp(-(next_states[..., :num_joints] - teleop_joint_targets).square().mean(dim = -1) / (0.1 ** 2))
+    smooth_penalty = action_smoothness_penalty(rollout.actions, order = 1) + action_smoothness_penalty(rollout.actions, order = 2)
+    rewards = 0.02 * (interaction_gate * obj_reward + hand_reward - 0.1 * smooth_penalty)
+
+    critic_goals = torch.cat((
+        torch.cat((teleop_joint_targets, teleop_joint_targets[:, -1:]), dim = 1),
+        torch.cat((ref_obj_pos, ref_obj_pos[:, -1:]), dim = 1)
+    ), dim = -1)
+
+    actor_loss = supermimic.actor_loss(
+        rewards,
+        rollout.terminals,
+        final_state = rollout.states[:, -1],
+        final_goal = critic_goals[:, -1],
+        sim_context = detached_sim_context
+    )
+    actor_loss.backward()
+    assert has_nonzero_grads(actor) and not has_nonzero_grads(world_model)
+    assert object_embeddings.weight.grad is None or object_embeddings.weight.grad.abs().sum() == 0
+
+    critic_loss = supermimic.critic_loss(
+        rollout.states,
+        rewards,
+        rollout.terminals,
+        goals = critic_goals,
+        sim_context = detached_sim_context
+    )
+    critic_loss.backward()
+    assert has_nonzero_grads(critic)
