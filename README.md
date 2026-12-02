@@ -4,6 +4,8 @@
 
 Unofficial implementation of [Supermimic, Scaling Humanoid Whole-Body Control with One Differentiable World Model](https://supermimic.github.io/), from Qiayuan Liao et al. of Berkeley
 
+I really like this paper. It deserves all the hype
+
 ## Install
 
 ```bash
