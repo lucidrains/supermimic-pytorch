@@ -29,7 +29,8 @@ from torch_einops_utils import (
     tree_flatten_with_inverse,
     tree_map_detach,
     tree_map_tensor,
-    uniform_like
+    uniform_like,
+    z_score
 )
 from torch_einops_utils.shape import assert_shape, is_shape, shape, size
 
@@ -526,6 +527,23 @@ def median_clip_rollout_losses(
     weights = torch.where(cap > 0., weights, 1.).to(losses.dtype).detach()
 
     return losses * weights
+
+# risk-averse rollout weighting (z-score exponential tilt; 0 = uniform, > 0 focuses on failures)
+
+def risk_weight_rollout_losses(
+    losses: Tensor,                         # (b,)
+    risk_aversion: float = 0.,
+    baseline: Tensor | None = None          # (b,) optional value baseline V(s_0)
+) -> Tensor:
+    if risk_aversion == 0. or losses.numel() < 2:
+        return losses
+
+    scores = losses.detach().float()
+    if exists(baseline):
+        scores = scores + baseline.detach().float()
+
+    weights = (risk_aversion * z_score(scores).tanh()).softmax(dim = -1) * losses.numel()
+    return losses * weights.to(losses.dtype)
 
 # actor
 
@@ -1786,7 +1804,8 @@ class SuperMimic(Module):
         antithetic_explorative_latent: bool = True,
         wm_explorative_latent_scale: float = 0.,
         use_median_grad_clip: bool | None = None,
-        median_grad_clip_mult = 10.
+        median_grad_clip_mult = 10.,
+        risk_aversion: float = 0.
     ):
         super().__init__()
         assert not (exists(actor_obs_key) and exists(state_to_obs)), 'pass either `actor_obs_key` or `state_to_obs`'
@@ -1808,6 +1827,10 @@ class SuperMimic(Module):
         self.use_median_grad_clip = use_median_grad_clip
         self.median_grad_clip_mult = median_grad_clip_mult
         self._action_probe = None
+
+        # risk-averse rollout weighting (0. = uniform base case; > 0 upweights worse rollouts)
+
+        self.risk_aversion = risk_aversion
 
         self.actor = actor
         self.world_model = world_model
@@ -1995,7 +2018,9 @@ class SuperMimic(Module):
         discount_factor = None,
         num_explorative_rollouts: int | None = None,
         use_median_grad_clip: bool | None = None,
-        median_grad_clip_mult: float | None = None
+        median_grad_clip_mult: float | None = None,
+        baseline_value: Tensor | None = None, # (b,) optional V(s_0) baseline for advantage risk weighting
+        risk_aversion: float | None = None
     ):
         discount_factor = default(discount_factor, self.discount_factor)
         k = default(num_explorative_rollouts, self.num_explorative_rollouts)
@@ -2045,6 +2070,7 @@ class SuperMimic(Module):
             gates, _ = pack([gates, torch.ones_like(bootstrap_value)], 'b *')
 
         losses = select_explorative_loss(-self.assoc_scan(gates, rewards)[:, 0], k)
+        losses = risk_weight_rollout_losses(losses, default(risk_aversion, self.risk_aversion), baseline = baseline_value)
 
         if self.should_median_grad_clip(horizon, use_median_grad_clip) and losses.requires_grad:
             assert exists(self._action_probe), 'pass `use_median_grad_clip = True` to `SuperMimic` or `forward`'

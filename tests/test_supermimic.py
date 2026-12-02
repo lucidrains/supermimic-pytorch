@@ -1532,3 +1532,30 @@ def test_dex_mimic_anything_teleop():
     )
     critic_loss.backward()
     assert has_nonzero_grads(critic)
+
+def test_rollout_risk_aversion():
+    from supermimic_pytorch import risk_weight_rollout_losses
+
+    losses = torch.tensor([-10., -2., 0., 2., 10.])
+    assert torch.allclose(risk_weight_rollout_losses(losses, risk_aversion = 0.), losses)
+
+    w_pos = risk_weight_rollout_losses(losses, risk_aversion = 0.5) / losses
+    w_neg = risk_weight_rollout_losses(losses, risk_aversion = -0.5) / losses
+    assert w_pos[-1] > w_pos[0] and w_neg[0] > w_neg[-1]
+
+    wm = WorldModel(dim_state = 8, dim_action = 3, dim_sim_context = 0, dim_hiddens = (32, 32), pred_reward = True, pred_terminal = True)
+    actor = MLP(8, 32, 3, activation = nn.GELU())
+    critic = Critic(dim_state = 8, dim_goal = 0, dim_sim_context = 0, dim_hiddens = (32,))
+    sm = SuperMimic(actor = actor, world_model = wm, critic = critic, use_ema_critic = True, risk_aversion = 0.5)
+
+    s0 = torch.randn(16, 8)
+    rollout = sm(s0, num_rollout_timesteps = 8)
+    loss_base = SuperMimic(actor = actor, world_model = wm, critic = critic, use_ema_critic = True).actor_loss(rollout.rewards, rollout.terminals, final_state = rollout.states[:, -1])
+    loss_zero = sm.actor_loss(rollout.rewards, rollout.terminals, final_state = rollout.states[:, -1], risk_aversion = 0.)
+    assert torch.isclose(loss_base, loss_zero, atol = 1e-6)
+
+    with torch.no_grad():
+        v0 = critic(s0)
+    loss_risk = sm.actor_loss(rollout.rewards, rollout.terminals, final_state = rollout.states[:, -1], baseline_value = v0)
+    loss_risk.backward()
+    assert has_nonzero_grads(actor) and not has_grads(wm) and not has_grads(critic)
