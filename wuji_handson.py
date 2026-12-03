@@ -821,7 +821,7 @@ def train_handson(
     obs_window: int = 2, action_window: int = 1,
     encoder_hiddens = (256, 256), policy_hiddens = (512, 512, 256), wm_hiddens = (512, 512, 512), critic_hiddens = (256, 256),
     dim_explorative_latent: int = 4, num_explorative_rollouts: int = 2,
-    wm_lr: float = 6e-4, actor_lr: float = 5e-4, critic_lr: float = 3e-4,
+    wm_lr: float = 6e-4, wm_weight_decay: float = 1e-2, actor_lr: float = 5e-4, critic_lr: float = 3e-4,
     use_median_grad_clip: bool = True, eval_every: int = 10,
     mixed_precision: str = 'no', log_with: str | None = None, seed: int = 42, device: str = 'auto'
 ) -> dict[str, Any]:

@@ -24,7 +24,8 @@ from torch_einops_utils import temp_eval
 from supermimic_pytorch import (
     ActionSmoothnessTerm, AnalyticalReward, Critic, HistoryWindow,
     JointLimitPenalty, LatentMotionActor, LatentPolicy, SuperMimic,
-    TrackingTerm, WelfordNormalizer, WorldModel, fall_termination, load_policy
+    TrackingTerm, WelfordNormalizer, WorldModel, WorldModelTrainer,
+    fall_termination, load_policy
 )
 from supermimic_pytorch.mujoco_mocap import (
     MocapCollectEnvs, MotionBank, Robot, build_motion_bank,
@@ -435,7 +436,7 @@ def train(
     wm_updates: int = 20, policy_updates: int = 8, critic_updates: int = 4, command_every: int = 8, switch_every: int = 24,
     obs_window: int = 2, action_window: int = 1, encoder_hiddens = (128, 128), policy_hiddens = (256, 256, 256),
     wm_hiddens = (512, 512, 512), critic_hiddens = (256, 256), dim_explorative_latent: int = 4, num_explorative_rollouts: int = 2,
-    wm_lr: float = 6e-4, actor_lr: float = 5e-4, critic_lr: float = 3e-4, ema_actor_decay: float = 0.96, critic_ema_decay: float = 0.99,
+    wm_lr: float = 6e-4, wm_weight_decay: float = 1e-2, actor_lr: float = 5e-4, critic_lr: float = 3e-4, ema_actor_decay: float = 0.96, critic_ema_decay: float = 0.99,
     discount_factor: float = 0.99, gae_lam: float = 0.95, use_median_grad_clip: bool | None = None, median_grad_clip_mult = 10.,
     # accelerate & logging
     mixed_precision: str = 'no', log_with: str | None = None, eval_every: int = 10, seed: int = 42, device: str = 'auto'
@@ -548,13 +549,19 @@ def train(
     critic = (call_factory(critic_fn, dict(**critic_kw, robot = rob, bank = bank)) if exists(critic_fn) else Critic(**critic_kw)).to(dev)
     sync_models(accelerator, world_model, actor, critic)
 
-    wm_opt = AdamW(world_model.parameters(), lr = wm_lr, weight_decay = 1e-5)
+    wm_trainer = WorldModelTrainer(
+        world_model,
+        lr = wm_lr,
+        weight_decay = wm_weight_decay,
+        lr_end = wm_lr * 0.15,
+        total_steps = warmup_wm_updates + iterations * wm_updates,
+        accelerator = accelerator
+    )
     actor_opt = AdamW(actor.parameters(), lr = actor_lr, betas = (0.9, 0.95), weight_decay = 1e-5)
     critic_opt = AdamW(critic.parameters(), lr = critic_lr, weight_decay = 1e-5)
 
-    wm_sched = CosineAnnealingLR(wm_opt, T_max = max(1, warmup_wm_updates + iterations * wm_updates), eta_min = wm_lr * 0.15)
     actor_sched = CosineAnnealingLR(actor_opt, T_max = max(1, iterations * policy_updates), eta_min = actor_lr * 0.10)
-    wm_opt, actor_opt, critic_opt = accelerator.prepare(wm_opt, actor_opt, critic_opt)
+    actor_opt, critic_opt = accelerator.prepare(actor_opt, critic_opt)
 
     ema_actor = EMA(actor, beta = ema_actor_decay, include_online_model = False, update_after_step = 0, update_every = 1).to(dev)
 
@@ -705,19 +712,6 @@ def train(
                         act_cache = action_history.reset(act_cache, done_t)
                     smooth_rand[done_t] = 0.
 
-    def fit_world_model(updates: int) -> float:
-        world_model.train()
-        last_loss = 0.0
-
-        for _ in range(updates):
-            b = buffer.sample(batch_size, horizon = wm_horizon, to_named_tuple = ('state', 'action', 'next_state'), device = dev)
-            with accelerator.autocast():
-                loss = world_model.rollout(b.state[:, 0], b.action, b.next_state)[0] / wm_horizon
-            step_optimizer(accelerator, wm_opt, loss, world_model.parameters(), max_norm = 1.0, sched = wm_sched)
-            last_loss = float(loss.item())
-
-        return last_loss
-
     # training loop
 
     unif_temp = 5.0 / max(1, dim_latent)
@@ -732,7 +726,7 @@ def train(
     )
 
     collect(warmup_steps, random = True)
-    wm_loss = fit_world_model(warmup_wm_updates)
+    wm_loss = wm_trainer.fit(buffer, warmup_wm_updates, batch_size = batch_size, horizon = wm_horizon)
     best_score = float('inf')
     history = []
 
@@ -741,7 +735,7 @@ def train(
         cur_lat_noise = cosine_anneal(latent_noise, latent_noise * 0.65, frac)
 
         collect(collect_steps, action_noise = 0.08 - 0.06 * frac, lat_noise = cur_lat_noise * 0.75)
-        wm_loss = fit_world_model(wm_updates)
+        wm_loss = wm_trainer.fit(buffer, wm_updates, batch_size = batch_size, horizon = wm_horizon)
 
         actor.train()
         for _ in range(policy_updates):

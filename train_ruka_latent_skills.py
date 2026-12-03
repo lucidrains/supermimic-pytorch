@@ -57,7 +57,7 @@ from x_mlps_pytorch import MLP
 from x_ppo import calc_gae, calc_smdp_gae, clipped_value_loss_fn, ppo_actor_loss
 
 from env_ssl_wrapper import LatentActionWrapper, StandardizeEnvWrapper
-from supermimic_pytorch import Critic, HistoryWindow, LatentMotionActor, SuperMimic, WorldModel
+from supermimic_pytorch import Critic, HistoryWindow, LatentMotionActor, SuperMimic, WorldModel, WorldModelTrainer
 from train_ruka_hand import (
     FPS, LOCKED_JOINTS, SUBSTEPS, TIP_BODIES,
     build_ruka_model, cosine_anneal, default, exists,
@@ -250,7 +250,7 @@ def eval_stage1(model: mujoco.MjModel, skills: dict, actor: LatentMotionActor, d
 
     return res
 
-def train_stage1(model: mujoco.MjModel, skills: dict, out_path: Path, device: torch.device, *, seed = 42, dim_latent = 2, num_iterations = 95, obs_window = 2, action_window = 1):
+def train_stage1(model: mujoco.MjModel, skills: dict, out_path: Path, device: torch.device, *, seed = 42, dim_latent = 2, num_iterations = 95, obs_window = 2, action_window = 1, wm_weight_decay = 1e-2):
     seed_everything(seed)
     nq, dim_state, dim_motion = model.nq, 2 * model.nq, skills['motion_feats'].shape[-1]
     batch_size, wm_horizon, imag_horizon = 256, 8, 16
@@ -288,8 +288,13 @@ def train_stage1(model: mujoco.MjModel, skills: dict, out_path: Path, device: to
         discount_factor = 0.99, num_explorative_rollouts = 2, dim_explorative_latent = 4, explorative_latent_scale = 0.20,
     ).to(device)
 
-    wm_opt = AdamW(world_model.parameters(), lr = 6e-4, weight_decay = 1e-5)
-    wm_sched = CosineAnnealingLR(wm_opt, T_max = max(1, warmup_wm_updates + num_iterations * wm_updates), eta_min = 1e-4)
+    wm_trainer = WorldModelTrainer(
+        world_model,
+        lr = 6e-4,
+        weight_decay = wm_weight_decay,
+        lr_end = 1e-4,
+        total_steps = warmup_wm_updates + num_iterations * wm_updates
+    )
     actor_opt = AdamW(actor.parameters(), lr = 5e-4, betas = (0.9, 0.95), weight_decay = 1e-5)
     actor_sched = CosineAnnealingLR(actor_opt, T_max = max(1, num_iterations * policy_updates), eta_min = 5e-5)
     critic_opt = AdamW(critic.parameters(), lr = 3e-4, weight_decay = 1e-5)
@@ -335,24 +340,15 @@ def train_stage1(model: mujoco.MjModel, skills: dict, out_path: Path, device: to
                     act_cache = action_history.reset(act_cache, done_t)
                     smooth_rand[dones] = 0.
 
-    def fit_wm(updates: int) -> float:
-        world_model.train()
-        for _ in range(updates):
-            b = buffer.sample(batch_size, horizon = wm_horizon, to_named_tuple = ('state', 'action', 'next_state'), device = device)
-            loss = world_model.rollout(b.state[:, 0], b.action, b.next_state)[0] / wm_horizon
-            step_optimizer(wm_opt, loss, world_model.parameters(), max_norm = 1.0)
-            wm_sched.step()
-        return float(loss.item())
-
     print(f'[stage 1] supermimic latent actor ({NUM_SKILLS} skills -> {dim_latent}d) on {device}', flush = True)
     collect(warmup_steps, random = True)
-    wm_loss = fit_wm(warmup_wm_updates)
+    wm_loss = wm_trainer.fit(buffer, warmup_wm_updates, batch_size = batch_size, horizon = wm_horizon)
 
     for it in range(1, num_iterations + 1):
         frac = (it - 1) / max(1, num_iterations - 1)
         cur_lat_noise = cosine_anneal(0.14, 0.10, frac)
         collect(collect_steps, action_noise = 0.08 - 0.06 * frac, latent_noise = cur_lat_noise * 0.75)
-        wm_loss = fit_wm(wm_updates)
+        wm_loss = wm_trainer.fit(buffer, wm_updates, batch_size = batch_size, horizon = wm_horizon)
 
         actor.train()
         for _ in range(policy_updates):

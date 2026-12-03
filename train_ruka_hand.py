@@ -58,7 +58,8 @@ from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
 
 from supermimic_pytorch import (
     ActionSmoothnessTerm, AnalyticalReward, Critic, ForwardKinematics,
-    HistoryWindow, JointLimitPenalty, SuperMimic, TrackingTerm, WorldModel
+    HistoryWindow, JointLimitPenalty, SuperMimic, TrackingTerm, WorldModel,
+    WorldModelTrainer
 )
 
 # constants
@@ -621,6 +622,7 @@ def train(
     critic_updates = 4,
     wm_lr = 6e-4,
     wm_lr_end = 1e-4,
+    wm_weight_decay = 1e-2,
     actor_lr = 4e-4,
     actor_lr_end = 3e-5,
     critic_lr = 3e-4,
@@ -723,8 +725,14 @@ def train(
 
     # optimizers & replay buffer
 
-    wm_opt = AdamW(world_model.parameters(), lr = wm_lr, weight_decay = weight_decay)
-    wm_sched = CosineAnnealingLR(wm_opt, T_max = max(1, warmup_wm_updates + num_iterations * wm_updates), eta_min = wm_lr_end)
+    wm_trainer = WorldModelTrainer(
+        world_model,
+        lr = wm_lr,
+        weight_decay = wm_weight_decay,
+        lr_end = wm_lr_end,
+        total_steps = warmup_wm_updates + num_iterations * wm_updates,
+        max_grad_norm = grad_clip_norm
+    )
     actor_opt = AdamW(actor.parameters(), lr = actor_lr, betas = (0.9, 0.95), weight_decay = weight_decay)
     actor_sched = CosineAnnealingLR(actor_opt, T_max = max(1, num_iterations * policy_updates), eta_min = actor_lr_end)
     critic_opt = AdamW(critic.parameters(), lr = critic_lr, weight_decay = weight_decay) if use_critic else None
@@ -770,17 +778,7 @@ def train(
                     caches = (actor.obs_history.reset(caches[0], done_t), actor.action_history.reset(caches[1], done_t))
 
     def fit_world_model(updates: int) -> float:
-        if not train_wm:
-            return float('nan')
-
-        world_model.train()
-        for _ in range(updates):
-            batch = buffer.sample(batch_size, horizon = wm_horizon, to_named_tuple = ('state', 'action', 'next_state'), device = device)
-            loss = world_model.rollout(batch.state[:, 0], batch.action, batch.next_state)[0] / wm_horizon
-            step_optimizer(wm_opt, loss, world_model.parameters(), max_norm = grad_clip_norm)
-            wm_sched.step()
-
-        return float(loss.item())
+        return wm_trainer.fit(buffer, updates, batch_size = batch_size, horizon = wm_horizon) if train_wm else float('nan')
 
     def log_eval(iteration: int, wm_loss: float) -> dict:
         with temp_eval(ema_actor.ema_model):

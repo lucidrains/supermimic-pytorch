@@ -51,7 +51,7 @@ from discrete_continuous_embed_readout import MultiCategorical
 from memmap_replay_buffer import StreamReplayBuffer
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
 
-from supermimic_pytorch import WorldModel, LatentWorldModel, Critic, SuperMimic, HistoryWindow
+from supermimic_pytorch import WorldModel, LatentWorldModel, WorldModelTrainer, Critic, SuperMimic, HistoryWindow
 from supermimic_pytorch.supermimic import repeat_batch
 
 # helpers
@@ -335,6 +335,7 @@ def main(
     terminal_anchor_weight = 0.02,
     batch_size = 256,
     wm_lr = 3e-4,
+    wm_weight_decay = 1e-2,
     actor_lr = 1.8e-4,
     critic_lr = 3e-4,
     weight_decay = 1e-5,
@@ -491,7 +492,12 @@ def main(
 
     # optimizers
 
-    world_model_opt = AdamW(world_model.parameters(), lr = wm_lr, weight_decay = weight_decay)
+    wm_trainer = WorldModelTrainer(
+        world_model,
+        lr = wm_lr,
+        weight_decay = wm_weight_decay,
+        max_grad_norm = max_grad_norm
+    )
     actor_opt = AdamW(actor.parameters(), lr = actor_lr, weight_decay = weight_decay)
     actor_scheduler = CosineAnnealingLR(actor_opt, T_max = num_iterations, eta_min = actor_lr * 0.2)
     critic_opt = AdamW(critic.parameters(), lr = critic_lr, weight_decay = weight_decay)
@@ -599,84 +605,75 @@ def main(
 
     # world model update helper
 
+    wm_fields = ('state', 'action', 'next_state', 'terminal', 'reward')
+
     def update_world_model(num_updates: int, latent_scale: float | None = None):
         r_stats = buffer.field_stats('reward', filter_fields = real_only)
         reward_scale = tensor(max(r_stats.rms, 1e-2) if r_stats.count >= 64 else 1., dtype = torch.float32, device = device)
 
+        if wm_warmup_steps == 0:
+            wm_trainer.fit(
+                buffer,
+                num_updates,
+                batch_size = batch_size,
+                horizon = wm_horizon,
+                fields = wm_fields,
+                reward_scale = reward_scale,
+                sample_kwargs = dict(mixture = recent_mixture),
+                explorative_latent_scale = latent_scale
+            )
+            return reward_scale
+
         for _ in range(num_updates):
-            rollout_kwargs = dict()
+            starts = buffer.sample(
+                max(1, batch_size // 10),
+                horizon = wm_horizon,
+                filter_fields = real_starts,
+                window_filter_mode = 'start',
+                allow_empty = True,
+                to_named_tuple = wm_fields,
+                device = device
+            )
+            n_starts = size(starts.state, '[b] ...') if exists(starts) else 0
+            n_mid = batch_size - n_starts
 
-            if wm_warmup_steps > 0:
-                starts = buffer.sample(
-                    max(1, batch_size // 10),
-                    horizon = wm_horizon,
-                    filter_fields = real_starts,
-                    window_filter_mode = 'start',
-                    allow_empty = True,
-                    to_named_tuple = ('state', 'action', 'next_state', 'terminal', 'reward'),
-                    device = device
-                )
-                n_starts = size(starts.state, '[b] ...') if exists(starts) else 0
-                n_mid = batch_size - n_starts
+            mid = buffer.sample(
+                n_mid,
+                horizon = wm_warmup_steps + wm_horizon,
+                mixture = recent_mixture,
+                to_named_tuple = wm_fields,
+                device = device
+            )
 
-                mid = buffer.sample(
-                    n_mid,
-                    horizon = wm_warmup_steps + wm_horizon,
-                    mixture = recent_mixture,
-                    to_named_tuple = ('state', 'action', 'next_state', 'terminal', 'reward'),
-                    device = device
-                )
+            past_states, past_actions = mid.state[:, :wm_warmup_steps], mid.action[:, :wm_warmup_steps]
+            past_mask = torch.ones((n_mid, wm_warmup_steps), dtype = torch.bool, device = device)
 
-                past_states, past_actions = mid.state[:, :wm_warmup_steps], mid.action[:, :wm_warmup_steps]
-                past_mask = torch.ones((n_mid, wm_warmup_steps), dtype = torch.bool, device = device)
+            s0 = mid.state[:, wm_warmup_steps]
+            actions, next_states = mid.action[:, wm_warmup_steps:], mid.next_state[:, wm_warmup_steps:]
+            terminals, rewards = mid.terminal[:, wm_warmup_steps:], mid.reward[:, wm_warmup_steps:]
 
-                s0 = mid.state[:, wm_warmup_steps]
-                actions, next_states = mid.action[:, wm_warmup_steps:], mid.next_state[:, wm_warmup_steps:]
-                terminals, rewards = mid.terminal[:, wm_warmup_steps:], mid.reward[:, wm_warmup_steps:]
+            if n_starts > 0:
+                past_states = pad_right_at_dim(past_states, n_starts, dim = 0)
+                past_actions = pad_right_at_dim(past_actions, n_starts, dim = 0)
+                past_mask = pad_right_at_dim(past_mask, n_starts, dim = 0, value = False)
+                s0 = cat((s0, starts.state[:, 0]), dim = 0)
+                actions = cat((actions, starts.action), dim = 0)
+                next_states = cat((next_states, starts.next_state), dim = 0)
+                terminals = cat((terminals, starts.terminal), dim = 0)
+                rewards = cat((rewards, starts.reward), dim = 0)
 
-                if n_starts > 0:
-                    past_states = pad_right_at_dim(past_states, n_starts, dim = 0)
-                    past_actions = pad_right_at_dim(past_actions, n_starts, dim = 0)
-                    past_mask = pad_right_at_dim(past_mask, n_starts, dim = 0, value = False)
-                    s0 = cat((s0, starts.state[:, 0]), dim = 0)
-                    actions = cat((actions, starts.action), dim = 0)
-                    next_states = cat((next_states, starts.next_state), dim = 0)
-                    terminals = cat((terminals, starts.terminal), dim = 0)
-                    rewards = cat((rewards, starts.reward), dim = 0)
-
-                rollout_kwargs = dict(
-                    past_states = past_states,
-                    past_actions = past_actions,
-                    past_mask = past_mask,
-                    detach_warmup = detach_wm_warmup
-                )
-            else:
-                batch = buffer.sample(
-                    batch_size,
-                    horizon = wm_horizon,
-                    mixture = recent_mixture,
-                    to_named_tuple = ('state', 'action', 'next_state', 'terminal', 'reward'),
-                    device = device
-                )
-                s0, actions, next_states, terminals, rewards = batch.state[:, 0], batch.action, batch.next_state, batch.terminal, batch.reward
-
-            wm_loss, _, _ = world_model.rollout(
+            wm_trainer(
                 s0,
                 actions,
                 next_states,
                 next_terminals = terminals,
                 next_rewards = rewards / reward_scale,
                 explorative_latent_scale = latent_scale,
-                **rollout_kwargs
+                past_states = past_states,
+                past_actions = past_actions,
+                past_mask = past_mask,
+                detach_warmup = detach_wm_warmup
             )
-
-            world_model_opt.zero_grad()
-            (wm_loss / wm_horizon).backward()
-            clip_grad_norm_(world_model.parameters(), max_grad_norm)
-            world_model_opt.step()
-
-            if hasattr(world_model, 'update_ema'):
-                world_model.update_ema()
 
         return reward_scale
 

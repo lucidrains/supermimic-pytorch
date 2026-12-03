@@ -18,13 +18,15 @@ $ pip install supermimic-pytorch
 import torch
 from torch import nn
 from x_mlps_pytorch import MLP
-from supermimic_pytorch import WorldModel, SuperMimic
+from supermimic_pytorch import WorldModel, WorldModelTrainer, SuperMimic
 
 world_model = WorldModel(
     dim_state = 71,
     dim_action = 29,
     dim_sim_context = 33
 )
+
+wm_trainer = WorldModelTrainer(world_model)
 
 actor = MLP(71 + 71, 2048, 1024, 512, 256, 29, activation = nn.GELU())
 
@@ -42,16 +44,15 @@ logged_actions = torch.randn(4, 32, 29)
 logged_next_states = torch.randn(4, 32, 71)
 logged_terminals = torch.randint(0, 2, (4, 32)).float()
 
-# fit world model autoregressively on k = 32 window
+# fit world model autoregressively on k = 32 window (AdamW with weight decay on 2D+ weights)
 
-wm_loss, _, _ = world_model.rollout(
+wm_loss = wm_trainer(
     state,
     logged_actions,
     logged_next_states,
     sim_context = sim_context,
     next_terminals = logged_terminals
 )
-wm_loss.backward()
 
 # imagine H = 32 steps through frozen world model and train actor via bptt
 

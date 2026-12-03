@@ -27,6 +27,11 @@ from supermimic_pytorch.ensemble import (
     WorldModelEnsemble
 )
 
+from supermimic_pytorch.world_model_trainer import (
+    WorldModelTrainer,
+    separate_weight_decayable_params
+)
+
 from supermimic_pytorch.rewards import (
     AnalyticalReward,
     TrackingTerm,

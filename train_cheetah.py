@@ -67,7 +67,8 @@ from supermimic_pytorch import (
     HistoryWindow,
     SuperMimic,
     TrackingTerm,
-    WorldModel
+    WorldModel,
+    WorldModelTrainer
 )
 
 # constants
@@ -613,6 +614,7 @@ def train_supermimic_tracker(
     wm_explorative_latent_scale_end = 0.,
     wm_antithetic_explorative_latent = True,
     wm_imag_explorative_latent_scale = 0.,
+    wm_weight_decay = 1e-2,
     amp_weight = 0.,
     amp_every = 4,
     amp_prob = 1.,
@@ -714,7 +716,7 @@ def train_supermimic_tracker(
 
         # optimizers
 
-        world_model_opt = AdamW(world_model.parameters(), lr = 5e-4, weight_decay = 1e-5)
+        wm_trainer = WorldModelTrainer(world_model, lr = 5e-4, weight_decay = wm_weight_decay)
         actor_opt = AdamW(actor.parameters(), lr = 3e-4, betas = (0.9, 0.95), weight_decay = 1e-5)
         actor_scheduler = CosineAnnealingLR(actor_opt, T_max = num_iterations * policy_updates, eta_min = 3e-5)
         critic_opt = AdamW(critic.parameters(), lr = 3e-4, weight_decay = 1e-5)
@@ -773,23 +775,6 @@ def train_supermimic_tracker(
                     if dones.any():
                         train_policy.reset(as_tensor(dones, device = device))
 
-        def fit_world_model(num_updates: int, latent_scale: float | None = None) -> float:
-            world_model.train()
-            fields = ('state', 'action', 'next_state')
-
-            for _ in range(num_updates):
-                batch = buffer.sample(batch_size, horizon = wm_horizon, to_named_tuple = fields, device = device)
-                wm_loss, _, _ = world_model.rollout(
-                    batch.state[:, 0],
-                    batch.action,
-                    batch.next_state,
-                    explorative_latent_scale = latent_scale
-                )
-                loss = wm_loss / wm_horizon
-                step_optimizer(world_model_opt, loss, world_model.parameters())
-
-            return float(loss.item())
-
         def eval_ema(iteration: int | None = None, wm_loss = 0., render = False) -> dict:
             eval_policy = RolloutPolicy(ema_actor.ema_model, eval_envs.num_envs, device)
 
@@ -811,7 +796,7 @@ def train_supermimic_tracker(
         # warmup with random exploration and pretrain world model
 
         collect_steps(160, random = True)
-        wm_loss = fit_world_model(300)
+        wm_loss = wm_trainer.fit(buffer, 300, batch_size = batch_size, horizon = wm_horizon)
         eval_ema(0, wm_loss)
 
         ckpt_path = out_path / 'supermimic_tracker_actor.pt'
@@ -827,7 +812,7 @@ def train_supermimic_tracker(
             cur_wm_latent_scale = cosine_anneal(wm_explorative_latent_scale, wm_explorative_latent_scale_end, frac)
 
             collect_steps(16)
-            wm_loss = fit_world_model(10, latent_scale = cur_wm_latent_scale)
+            wm_loss = wm_trainer.fit(buffer, 10, batch_size = batch_size, horizon = wm_horizon, explorative_latent_scale = cur_wm_latent_scale)
 
             # imagine through frozen world model and update actor via bptt
 
@@ -1148,6 +1133,7 @@ def main(
     wm_explorative_latent_scale_end = 0.,
     wm_antithetic_explorative_latent = True,
     wm_imag_explorative_latent_scale = 0.,
+    wm_weight_decay = 1e-2,
     amp_weight = 0.,
     amp_every = 4,
     amp_prob = 1.,
@@ -1195,6 +1181,7 @@ def main(
         wm_explorative_latent_scale_end = wm_explorative_latent_scale_end,
         wm_antithetic_explorative_latent = wm_antithetic_explorative_latent,
         wm_imag_explorative_latent_scale = wm_imag_explorative_latent_scale,
+        wm_weight_decay = wm_weight_decay,
         amp_weight = amp_weight,
         amp_every = amp_every,
         amp_prob = amp_prob,

@@ -56,7 +56,7 @@ from torch_einops_utils import frozen, pad_right_at_dim, safe_cat, temp_eval
 from torch_einops_utils.shape import size
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
 
-from supermimic_pytorch import Critic, HistoryWindow, SuperMimic, WorldModel
+from supermimic_pytorch import Critic, HistoryWindow, SuperMimic, WorldModel, WorldModelTrainer
 
 # physics constants (matching pollen-robotics/microduck_rl)
 
@@ -443,7 +443,7 @@ def save_convergence_plot(history: list[dict], out_path: Path):
 def train(
     out_dir = './results_microduck',
     seed = 42,
-    num_iterations = 150,
+    num_iterations = 200,
     num_envs = 16,
     horizon = 400,
     wm_horizon = 16,
@@ -457,6 +457,7 @@ def train(
     critic_updates = 4,
     obs_window = 6,
     action_window = 3,
+    wm_weight_decay = 1e-2,
     risk_aversion = 0.5,
     eval_every = 10,
     save_video = True,
@@ -495,8 +496,13 @@ def train(
         use_median_grad_clip = True, risk_aversion = risk_aversion,
     ).to(dev)
 
-    wm_opt = AdamW(world_model.parameters(), lr = 5e-4, weight_decay = 1e-5)
-    wm_sched = CosineAnnealingLR(wm_opt, T_max = warmup_wm_updates + num_iterations * wm_updates, eta_min = 5e-5)
+    wm_trainer = WorldModelTrainer(
+        world_model,
+        lr = 5e-4,
+        weight_decay = wm_weight_decay,
+        lr_end = 5e-5,
+        total_steps = warmup_wm_updates + num_iterations * wm_updates
+    )
     actor_opt = AdamW(actor.parameters(), lr = 3e-4, betas = (0.9, 0.95), weight_decay = 1e-5)
     actor_sched = CosineAnnealingLR(actor_opt, T_max = num_iterations * policy_updates, eta_min = 3e-5)
     critic_opt = AdamW(critic.parameters(), lr = 3e-4, weight_decay = 1e-5)
@@ -531,19 +537,11 @@ def train(
                 if done.any():
                     deploy.reset(as_tensor(done, device = dev))
 
-    def fit_wm(n_updates: int) -> float:
-        world_model.train()
-        loss_v = 0.0
-        for _ in range(n_updates):
-            b = buffer.sample(batch_size, horizon = wm_horizon, mixture = recent_mix, to_named_tuple = ('state', 'action', 'next_state', 'contacts'), device = dev)
-            wm_loss, _, _ = world_model.rollout(b.state[:, 0], b.action, b.next_state, next_contacts = b.contacts)
-            wm_opt.zero_grad(); (wm_loss / wm_horizon).backward(); clip_grad_norm_(world_model.parameters(), 1.0); wm_opt.step(); wm_sched.step()
-            loss_v = float((wm_loss / wm_horizon).item())
-        return loss_v
+    wm_fit_kwargs = dict(batch_size = batch_size, horizon = wm_horizon, fields = ('state', 'action', 'next_state', 'contacts'), sample_kwargs = dict(mixture = recent_mix))
 
     collect(warmup_steps, random = True)
     supermimic.obs_normalizer.update(buffer.sample(min(2048, total_steps), filter_fields = real_only, fields = ('state',), device = dev)['state'][:, :DIM_PROPRIO])
-    wm_loss = fit_wm(warmup_wm_updates)
+    wm_loss = wm_trainer.fit(buffer, warmup_wm_updates, **wm_fit_kwargs)
 
     history, best_score = [], -float('inf')
     ckpt_path = out_path / 'supermimic_microduck_actor.pt'
@@ -571,7 +569,7 @@ def train(
     for it in range(1, num_iterations + 1):
         frac = (it - 1) / max(1, num_iterations - 1)
         collect(collect_steps, noise = 0.20 + (0.04 - 0.20) * frac)
-        wm_loss = fit_wm(wm_updates)
+        wm_loss = wm_trainer.fit(buffer, wm_updates, **wm_fit_kwargs)
 
         actor.train()
         cur_risk = risk_aversion * 0.5 * (1.0 + math.cos(math.pi * frac)) if risk_aversion != 0.0 else 0.0
