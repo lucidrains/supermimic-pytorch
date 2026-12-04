@@ -1,13 +1,12 @@
 from __future__ import annotations
 from collections import namedtuple
-from contextlib import nullcontext
-from typing import Callable
+from typing import Callable, Sequence
 
+import einx
 import torch
 from torch import Tensor
-from torch.nn import Module, Parameter, Linear, GELU
+from torch.nn import Module, Linear, GELU
 import torch.nn.functional as F
-from torch.utils._pytree import tree_map
 
 from einops import rearrange, reduce
 from ema_pytorch import EMA
@@ -18,30 +17,27 @@ from x_mlps_pytorch import MLP
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
 
 from supermimic_pytorch.supermimic import (
+    BaseWorldModel,
     State,
     add_state_noise,
     batch_size_of,
     calc_contact_loss,
     default,
-    ensure_seq,
     flatten_state,
     flatten_state_with_inverse,
-    prepend_state,
     reduce_explorative_loss,
     repeat_batch,
     resolve_action_dim,
     resolve_explorative_latent,
     resolve_gru,
     resolve_normalizer,
-    resolve_sim_context,
     resolve_step_context,
     resolve_step_context_seq,
     rollout_step_weights,
     run_recurrent,
     sample_explorative_latent,
     state_jacobian_hinge_loss,
-    to_one_hot,
-    warmup_gru_hidden
+    to_one_hot
 )
 from supermimic_pytorch.welford_normalizer import WelfordNormalizer
 
@@ -67,7 +63,7 @@ Losses = namedtuple('Losses', ('state', 'latent', 'recon', 'terminal', 'reward',
 
 # latent world model
 
-class LatentWorldModel(Module):
+class LatentWorldModel(BaseWorldModel):
     is_latent = True
     structured_input = False
 
@@ -76,6 +72,7 @@ class LatentWorldModel(Module):
         *,
         state_encoder: Module,
         state_decoder: Module,
+        dim_state: int | None = None,
         dim_action: int | None = None,
         num_discrete_actions: int | tuple[int, ...] | None = None,
         dim_sim_context = 33,
@@ -106,7 +103,11 @@ class LatentWorldModel(Module):
         explorative_latent_scale: float = 0.25,
         antithetic_explorative_latent: bool = True,
         state_normalizer: WelfordNormalizer | bool | None = None,
-        sim_context_dropout: float = 0.,
+        sim_context_dropout: float | None = None,
+        privileged_state_mask: Tensor | slice | Sequence[int] | Sequence[bool] | None = None,
+        privileged_state_dropout: float | None = None,
+        privileged_dropout: float | None = None,
+        teacher_force_unprivileged: bool = False,
         use_gru: Module | bool = False,
         gru_residual: bool = False,
         recirculate: Module | Callable[[Tensor, Tensor], Tensor] | bool | None = None
@@ -118,7 +119,16 @@ class LatentWorldModel(Module):
         assert 0. < rollout_loss_decay <= 1., '`rollout_loss_decay` must be in (0, 1]'
         assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
         assert jacobian_reg_weight >= 0. and jacobian_reg_margin >= 0.
-        assert 0. <= sim_context_dropout <= 1. and (sim_context_dropout == 0. or dim_sim_context > 0)
+
+        dim_drop_flags = self.init_privileged(
+            dim_state = dim_state,
+            dim_sim_context = dim_sim_context,
+            sim_context_dropout = sim_context_dropout,
+            privileged_state_mask = privileged_state_mask,
+            privileged_state_dropout = privileged_state_dropout,
+            privileged_dropout = privileged_dropout,
+            teacher_force_unprivileged = teacher_force_unprivileged
+        )
 
         # explorative modeling - Gladstone et al. (2026); antithetic pairing - Jia et al. (2025)
 
@@ -134,7 +144,7 @@ class LatentWorldModel(Module):
         self.dim_action = dim_action
         self.has_discrete_actions = len(self.num_discrete_actions) > 0
 
-        self.state_normalizer = resolve_normalizer(state_normalizer)
+        self.state_normalizer = resolve_normalizer(state_normalizer, data_shape = self.dim_state)
 
         mlp_klass = MLP if not normed_mlp else NormedMLP
 
@@ -164,13 +174,14 @@ class LatentWorldModel(Module):
 
         # latent transition backbone
 
-        dim_in = dim_latent + dim_action + dim_sim_context + dim_step_context + dim_explorative_latent
+        dim_in = dim_latent + dim_action + dim_sim_context + dim_drop_flags + dim_step_context + dim_explorative_latent
 
         self.transition_mlp = mlp_klass(dim_in, *dim_hiddens, activation = activation, activate_last = True)
 
         # predictions
 
         dim_embed = last(dim_hiddens)
+        self.dim_embed = dim_embed
         self.gru = resolve_gru(use_gru, dim_embed, residual = gru_residual, recirculate = recirculate, dim_initial = dim_hiddens[0])
         self.has_gru = exists(self.gru)
 
@@ -192,12 +203,8 @@ class LatentWorldModel(Module):
         if exists(self.to_terminal_pred):
             torch.nn.init.constant_(self.to_terminal_pred.bias, terminal_init_bias)
 
-        self.dim_sim_context = dim_sim_context
-        self.has_sim_context = dim_sim_context > 0
         self.dim_step_context = dim_step_context
         self.has_step_context = dim_step_context > 0
-        self.sim_context_dropout = float(sim_context_dropout)
-        self.null_sim_context = Parameter(torch.zeros(dim_sim_context)) if (self.has_sim_context and sim_context_dropout > 0.) else None
         self.pred_residual_latent = pred_residual_latent
 
         # losses (temporal decay rho^t - Hansen et al. 2024; training noise - Sanchez-Gonzalez et al. 2020; jacobian reg - Fang et al. 2025)
@@ -233,10 +240,24 @@ class LatentWorldModel(Module):
         unfreeze(self.state_decoder).train()
         return self
 
-    def encode(self, state: State):
-        if exists(self.state_normalizer):
-            state = self.state_normalizer.normalize(state)
-        return self.state_encoder(flatten_state(state))
+    def _encode_transition_input(self, flat: Tensor, drop_privileged = None):
+        normed, priv_flag = self.normalize_and_mask_state(flat, drop_privileged = drop_privileged, return_drop_flag = True)
+        if normed.ndim == 3:
+            b, t = shape(normed, '[b t] d')
+            latent = rearrange(self.state_encoder(rearrange(normed, 'b t d -> (b t) d')), '(b t) d -> b t d', b = b, t = t)
+        else:
+            latent = self.state_encoder(normed)
+        return latent, priv_flag
+
+    def encode(
+        self,
+        state: State,
+        *,
+        drop_privileged: Tensor | bool | None = None,
+        return_drop_flag: bool = False
+    ):
+        latent, priv_flag = self._encode_transition_input(flatten_state(state), drop_privileged = drop_privileged)
+        return (latent, priv_flag) if return_drop_flag else latent
 
     def decode(self, latent):
         decoded = self.state_decoder(latent)
@@ -254,48 +275,6 @@ class LatentWorldModel(Module):
 
         self.target_state_encoder.update()
         return self
-
-    def init_hidden(self, batch_size: int, *, device = None, dtype = None) -> Tensor | None:
-        return self.gru.init_hidden(batch_size, device = device, dtype = dtype) if self.has_gru else None
-
-    def reset_hidden(self, hidden: Tensor | None, done: Tensor) -> Tensor | None:
-        return self.gru.reset_hidden(hidden, done) if self.has_gru else None
-
-    def resolve_sim_context(self, ref: Tensor, sim_context: Tensor | None, *, apply_dropout: bool = True) -> Tensor | None:
-        return resolve_sim_context(
-            ref, sim_context, self.dim_sim_context,
-            null_sim_context = self.null_sim_context,
-            dropout = self.sim_context_dropout if apply_dropout else 0.,
-            training = self.training
-        )
-
-    def warmup_hidden(
-        self,
-        past_states: State,
-        past_actions: Tensor,
-        sim_context: Tensor | None = None,
-        *,
-        past_step_context: State | None = None,
-        past_mask: Tensor | None = None,
-        episode_starts: Tensor | None = None,
-        hidden: Tensor | None = None,
-        detach: bool = True
-    ) -> Tensor | None:
-        if not self.has_gru:
-            return None
-        if exists(self.state_normalizer):
-            self.state_normalizer.init_stats(past_states)
-        flat = ensure_seq(flatten_state(past_states))
-        sim_context = self.resolve_sim_context(flat, sim_context, apply_dropout = False)
-        past_step_context = resolve_step_context_seq(flat, past_step_context, self.dim_step_context, size(flat, 'b [t] d'))
-        b, t = shape(flat, '[b t] d')
-        with (torch.no_grad() if detach else nullcontext()):
-            latents = rearrange(self.encode(rearrange(flat, 'b t d -> (b t) d')), '(b t) d -> b t d', b = b, t = t)
-        return warmup_gru_hidden(
-            self.gru, self.transition_mlp, latents, past_actions, self.num_discrete_actions, sim_context,
-            past_step_context = past_step_context, dim_explorative_latent = self.dim_explorative_latent,
-            past_mask = past_mask, episode_starts = episode_starts, hidden = hidden, detach = detach
-        )
 
     def rollout(
         self,
@@ -317,6 +296,7 @@ class LatentWorldModel(Module):
         past_episode_starts: Tensor | None = None,
         episode_starts: Tensor | None = None,
         detach_warmup: bool = False,
+        drop_privileged_state: Tensor | bool | None = None,
         num_explorative_rollouts: int | None = None,
         explorative_latent_scale: float | None = None,
         rollout_loss_decay: float | None = None,
@@ -336,15 +316,18 @@ class LatentWorldModel(Module):
 
         orig_batch = batch_size_of(state)
 
-        if exists(self.state_normalizer):
-            if default(update_normalizer, self.training):
-                self.state_normalizer.update(prepend_state(state, next_states))
-            else:
-                self.state_normalizer.init_stats(state)
+        self.maybe_update_normalizer(state, next_states, update_normalizer, is_seq = True)
 
         state, inverse_state = flatten_state_with_inverse(state)
         next_states = flatten_state(next_states, match = inverse_state)
-        sim_context = self.resolve_sim_context(state, sim_context)
+
+        drop_sim, drop_priv = self.sample_dropout(
+            orig_batch, state.device,
+            sim_context = sim_context,
+            drop_privileged_state = drop_privileged_state
+        )
+
+        sim_context = self.resolve_sim_context(state, sim_context, apply_dropout = False, drop_mask = drop_sim)
         step_context = resolve_step_context_seq(state, step_context, self.dim_step_context, num_steps)
 
         if self.has_gru and exists(past_states):
@@ -352,7 +335,8 @@ class LatentWorldModel(Module):
             hidden = self.warmup_hidden(
                 past_states, past_actions, sim_context,
                 past_step_context = past_step_context, past_mask = past_mask,
-                episode_starts = past_episode_starts, hidden = hidden, detach = detach_warmup
+                episode_starts = past_episode_starts, hidden = hidden, detach = detach_warmup,
+                drop_sim_context = drop_sim, drop_privileged_state = drop_priv
             )
         elif not self.has_gru:
             assert not exists(hidden), '`hidden` passed to a non-recurrent world model'
@@ -365,12 +349,14 @@ class LatentWorldModel(Module):
         if exists(episode_starts):
             assert_shape(episode_starts, 'b n', b = orig_batch, n = num_steps)
 
-        state, actions, next_states, sim_context, step_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts = repeat_batch(
-            (state, actions, next_states, sim_context, step_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts),
+        state, actions, next_states, sim_context, drop_sim, drop_priv, step_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts = repeat_batch(
+            (state, actions, next_states, sim_context, drop_sim, drop_priv, step_context, next_terminals, next_rewards, next_contacts, contact_mask, hidden, episode_starts),
             k
         )
 
-        latent = self.encode(state)
+        tf_unpriv_mask = self.teacher_force_mask(orig_batch * k, state.device, drop_sim, drop_priv)
+
+        latent, priv_flag = self.encode(state, drop_privileged = drop_priv, return_drop_flag = True)
 
         explorative_latent = None
 
@@ -421,6 +407,8 @@ class LatentWorldModel(Module):
                 reduce_loss = False,
                 update_normalizer = False,
                 apply_sim_context_dropout = False,
+                drop_sim_context = drop_sim,
+                priv_drop_flag = priv_flag,
                 hidden = hidden,
                 reset = step_reset,
                 return_hidden = True
@@ -432,6 +420,8 @@ class LatentWorldModel(Module):
             all_losses.append(Losses(*(t.mean() if exists(t) else None for t in losses)))
 
             latent = pred.latent # feed predicted latent back in
+            if exists(tf_unpriv_mask):
+                latent = einx.where('b, b d, b d -> b d', tf_unpriv_mask, self.encode(next_state, drop_privileged = drop_priv), latent)
 
         out = (reduce_explorative_loss(total_loss, k), all_preds, all_losses)
         return (*out, hidden) if return_hidden else out
@@ -454,6 +444,8 @@ class LatentWorldModel(Module):
         reduce_loss: bool = True,
         update_normalizer: bool | None = None,
         apply_sim_context_dropout: bool = True,
+        drop_sim_context: Tensor | bool | None = None,
+        priv_drop_flag: Tensor | None = None,
         hidden: Tensor | None = None,
         reset: Tensor | None = None,
         return_hidden: bool = False
@@ -462,7 +454,15 @@ class LatentWorldModel(Module):
             action = to_one_hot(action, self.num_discrete_actions, latent.dtype)
 
         assert action.ndim == 2, 'use `rollout` for a rollout loss'
-        sim_context = self.resolve_sim_context(latent, sim_context, apply_dropout = apply_sim_context_dropout)
+        sim_context, sim_flag = self.resolve_sim_context(
+            latent, sim_context,
+            apply_dropout = apply_sim_context_dropout and not exists(drop_sim_context),
+            drop_mask = drop_sim_context,
+            return_drop_flag = True
+        )
+        if not exists(priv_drop_flag) and exists(self.null_privileged_state):
+            priv_drop_flag = latent.new_zeros((size(latent, '[b] d'), 1))
+
         step_context = resolve_step_context(latent, step_context, self.dim_step_context)
 
         explorative_latent = resolve_explorative_latent(latent, explorative_latent, self.dim_explorative_latent)
@@ -476,7 +476,7 @@ class LatentWorldModel(Module):
 
         embed, next_hidden = run_recurrent(
             self.transition_mlp,
-            compact(latent, action, sim_context, step_context, explorative_latent),
+            compact(latent, action, sim_context, sim_flag, priv_drop_flag, step_context, explorative_latent),
             self.gru,
             hidden = hidden,
             reset = reset
@@ -581,7 +581,7 @@ class LatentWorldModel(Module):
 
     def forward(
         self,
-        state: State,                           # (b dim_state)
+        state: State,                           # (b dim_state) or (b dim_obs)
         action,                                 # (b dim_action)
         sim_context: Tensor | None = None,      # (b dim_sim_context)
         next_state: State | None = None,
@@ -596,20 +596,28 @@ class LatentWorldModel(Module):
         reduce_loss: bool = True,
         update_normalizer: bool | None = None,
         apply_sim_context_dropout: bool = True,
+        apply_privileged_state_dropout: bool = True,
+        drop_sim_context: Tensor | bool | None = None,
+        drop_privileged_state: Tensor | bool | None = None,
         hidden: Tensor | None = None,
         reset: Tensor | None = None,
         return_hidden: bool = False
     ):
         flat_state, inverse_state = flatten_state_with_inverse(state)
+        is_obs_only = self.has_privileged_state and size(flat_state, '... [d]') == self.dim_obs
 
-        if exists(self.state_normalizer):
-            if default(update_normalizer, self.training and exists(next_state)):
-                real_states = tree_map(lambda a, b: torch.stack((a, b), dim = 1), state, next_state) if exists(next_state) else state
-                self.state_normalizer.update(real_states)
-            else:
-                self.state_normalizer.init_stats(state)
+        self.maybe_update_normalizer(state, next_state, update_normalizer, is_obs_only = is_obs_only)
 
-        latent = self.encode(flat_state)
+        drop_sim, drop_priv = self.sample_dropout(
+            size(flat_state, '[b] ...'), flat_state.device,
+            sim_context = sim_context,
+            apply_sim = apply_sim_context_dropout,
+            apply_priv = apply_privileged_state_dropout and not is_obs_only,
+            drop_sim_context = drop_sim_context,
+            drop_privileged_state = drop_privileged_state
+        )
+
+        latent, priv_flag = self.encode(flat_state, drop_privileged = drop_priv, return_drop_flag = True)
 
         return self.forward_from_latent(
             latent,
@@ -618,7 +626,7 @@ class LatentWorldModel(Module):
             next_state,
             next_terminal,
             next_reward,
-            inverse_state = inverse_state,
+            inverse_state = identity if is_obs_only else inverse_state,
             step_context = step_context,
             next_contacts = next_contacts,
             contact_mask = contact_mask,
@@ -626,7 +634,9 @@ class LatentWorldModel(Module):
             jacobian_reg_weight = jacobian_reg_weight,
             reduce_loss = reduce_loss,
             update_normalizer = False,
-            apply_sim_context_dropout = apply_sim_context_dropout,
+            apply_sim_context_dropout = False,
+            drop_sim_context = drop_sim,
+            priv_drop_flag = priv_flag,
             hidden = hidden,
             reset = reset,
             return_hidden = return_hidden

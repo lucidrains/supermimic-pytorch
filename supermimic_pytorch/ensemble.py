@@ -13,6 +13,7 @@ from supermimic_pytorch.latent_world_model import LatentWorldModel
 from supermimic_pytorch.supermimic import (
     EnsemblePredictions,
     State,
+    WorldModelEmbedMixin,
     batch_size_of,
     default,
     exists,
@@ -39,7 +40,7 @@ def gru_kwargs(member, hidden, return_hidden, **extra):
 
 # ensemble world model - Yu et al. (2020, MOPO); Li, Krause & Hutter (2026, RWM-U)
 
-class WorldModelEnsemble(Module):
+class WorldModelEnsemble(WorldModelEmbedMixin, Module):
     is_latent = False
 
     def __init__(
@@ -75,6 +76,11 @@ class WorldModelEnsemble(Module):
         self.std_eps = std_eps
 
         first = self.members[0]
+        self.dim_state = first.dim_state
+        self.dim_obs = first.dim_obs
+        self.has_privileged_state = first.has_privileged_state
+        self.privileged_state_mask = first.privileged_state_mask
+        self.dim_embed = first.dim_embed
         self.dim_action = first.dim_action
         self.num_discrete_actions = first.num_discrete_actions
         self.has_discrete_actions = first.has_discrete_actions
@@ -85,6 +91,9 @@ class WorldModelEnsemble(Module):
         self.structured_input = first.structured_input
         self.state_normalizer = None
         self.has_gru = any(member.has_gru for member in self.members)
+
+    def can_drop_privileged(self) -> bool:
+        return all(member.can_drop_privileged() for member in self.members)
 
     def unpack_hidden(self, hidden):
         if not exists(hidden):
@@ -102,6 +111,32 @@ class WorldModelEnsemble(Module):
         if not self.has_gru:
             return None
         return [member.warmup_hidden(past_states, past_actions, sim_context, hidden = h, **kwargs) if member.has_gru else None for member, h in zip(self.members, self.unpack_hidden(hidden))]
+
+    def step_embed(
+        self,
+        state_or_obs: State,
+        action: Tensor,
+        *,
+        step_context: State | None = None,
+        hidden = None,
+        reset: Tensor | None = None,
+        mask: Tensor | None = None,
+        return_hidden: bool = False
+    ):
+        embeds, next_hiddens = zip(*(
+            member.step_embed(
+                state_or_obs, action,
+                step_context = step_context,
+                hidden = m_h if member.has_gru else None,
+                reset = reset,
+                mask = mask,
+                return_hidden = True
+            )
+            for member, m_h in zip(self.members, self.unpack_hidden(hidden))
+        ))
+        mean_embed = reduce(torch.stack(embeds), 'm b d -> b d', 'mean')
+        out_hidden = list(next_hiddens) if self.has_gru else None
+        return (mean_embed, out_hidden) if return_hidden else mean_embed
 
     @torch.no_grad()
     def update_ema(self):

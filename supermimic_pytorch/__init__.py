@@ -5,10 +5,13 @@ from supermimic_pytorch.welford_normalizer import (
 
 from supermimic_pytorch.supermimic import (
     WorldModel,
+    WorldModelEmbedEncoder,
+    WorldModelEmbedCache,
     HiddenGRU,
     FiLM,
     Recirculate,
     LagrangianPrior,
+    BaseActor,
     Actor,
     StructuredActor,
     HumanoidActor,

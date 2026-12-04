@@ -344,3 +344,28 @@ $ uv run train_microduck.py
     url     = {https://arxiv.org/abs/2608.17981},
 }
 ```
+
+```bibtex
+@misc{liu2026wmloco,
+    title   = {World-Model-Augmented Visual Locomotion for Humanoids on Foothold-Constrained Terrain},
+    author  = {Yuxi Liu and Lijun Han and Ziming Wang and Ao Zhang and Cong Yang and Wei Sui},
+    year    = {2026},
+    eprint  = {2609.02542},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.RO},
+    url     = {https://arxiv.org/abs/2609.02542},
+}
+```
+
+```bibtex
+@inproceedings{gu2024dwl,
+    title     = {Advancing Humanoid Locomotion: Mastering Challenging Terrains with Denoising World Model Learning},
+    author    = {Xinyang Gu and Yen-Jen Wang and Xiang Zhu and Chengming Shi and Yanjiang Guo and Yichen Liu and Jianyu Chen},
+    booktitle = {Robotics: Science and Systems (RSS)},
+    year      = {2024},
+    eprint    = {2408.14472},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.RO},
+    url       = {https://arxiv.org/abs/2408.14472},
+}
+```
