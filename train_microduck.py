@@ -604,9 +604,11 @@ def train(
         supermimic.obs_normalizer.load_state_dict(ckpt['obs_normalizer'])
 
     final = evaluate_microduck(mj_model, ema_actor.ema_model, supermimic.obs_normalizer, dev, render_path = (out_path / 'microduck_supermimic.mp4') if save_video else None)
+    policy_config = dict(obs_window = obs_window, action_window = action_window, dim_proprio = DIM_PROPRIO, dim_action = NUM_JOINTS)
+    torch.save(dict(actor = ema_actor.ema_model.state_dict(), obs_normalizer = supermimic.obs_normalizer.state_dict(), config = policy_config, final = final), ckpt_path)
     save_convergence_plot(history, out_path / 'convergence.png')
     (out_path / 'metrics.json').write_text(json.dumps(dict(history = history, final = final, total_s = round(time.perf_counter() - t0, 1)), indent = 2))
-    print(f'[FINAL] {final} | total_time={time.perf_counter()-t0:.1f}s', flush = True)
+    print(f'[FINAL] {final} | policy={ckpt_path} | total_time={time.perf_counter()-t0:.1f}s', flush = True)
     return dict(history = history, final = final)
 
 if __name__ == '__main__':

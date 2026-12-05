@@ -77,3 +77,17 @@ from supermimic_pytorch.adversarial import (
     zero_centered_gradient_penalty,
     unitree_g1_amp_features
 )
+
+from supermimic_pytorch.ttt_lora import (
+    FastLoRAState,
+    TTTAdaptResult,
+    TTT_MATRIX_PRESETS,
+    smooth_adam_grad,
+    sample_ttt_active_mask,
+    make_ttt_signal,
+    resolve_target_linears,
+    TTTLoRA,
+    WorldModelTTT,
+    ActorTTT,
+    TTTStreamingRunner
+)

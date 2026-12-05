@@ -2219,7 +2219,9 @@ class SuperMimic(Module):
         use_world_model_embed: bool | None = None,
         dim_world_model_embed_out: int | None = None,
         world_model_embed_encoder: Module | None = None,
-        detach_world_model_embed: bool = True
+        detach_world_model_embed: bool = True,
+        world_model_ttt: Module | None = None,
+        actor_ttt: Module | None = None
     ):
         super().__init__()
         assert not (exists(actor_obs_key) and exists(state_to_obs)), 'pass either `actor_obs_key` or `state_to_obs`'
@@ -2266,6 +2268,8 @@ class SuperMimic(Module):
         self.actor = actor
         self.world_model = world_model
         self.critic = critic
+        self.world_model_ttt = world_model_ttt
+        self.actor_ttt = actor_ttt
         self.structured_actor = default(structured_actor, isinstance(actor, StructuredActor))
         self.structured_critic = default(structured_critic, isinstance(critic, Critic))
         self.wm_action_fn = wm_action_fn
@@ -2548,6 +2552,74 @@ class SuperMimic(Module):
         explorative_latent_scale: float | None = None,
         wm_explorative_latent_scale: float | None = None,
         update_normalizer: bool | None = None,
+        use_median_grad_clip: bool | None = None,
+        world_model_fast_state: dict | None = None,
+        actor_fast_state: dict | None = None
+    ):
+        if exists(world_model_fast_state):
+            assert exists(self.world_model_ttt), '`world_model_ttt` must be passed to `SuperMimic` when `world_model_fast_state` is used'
+        if exists(actor_fast_state):
+            assert exists(self.actor_ttt), '`actor_ttt` must be passed to `SuperMimic` when `actor_fast_state` is used'
+
+        wm_ttt_ctx = self.world_model_ttt.use(world_model_fast_state) if exists(world_model_fast_state) else nullcontext()
+        actor_ttt_ctx = self.actor_ttt.use(actor_fast_state) if exists(actor_fast_state) else nullcontext()
+
+        with wm_ttt_ctx, actor_ttt_ctx:
+            return self._forward_rollout(
+                initial_state,
+                sim_context = sim_context,
+                actor_goals = actor_goals,
+                actor_cond = actor_cond,
+                references = references,
+                past_obs = past_obs,
+                past_actions = past_actions,
+                past_mask = past_mask,
+                num_rollout_timesteps = num_rollout_timesteps,
+                step_context = step_context,
+                past_step_context = past_step_context,
+                past_states = past_states,
+                past_actor_goals = past_actor_goals,
+                world_model_hidden = world_model_hidden,
+                actor_hidden = actor_hidden,
+                world_model_embed_cache = world_model_embed_cache,
+                warmup_world_model_hidden = warmup_world_model_hidden,
+                warmup_actor_hidden = warmup_actor_hidden,
+                detach_actor_warmup = detach_actor_warmup,
+                detach_world_model_embed = detach_world_model_embed,
+                num_explorative_rollouts = num_explorative_rollouts,
+                explorative_latent_scale = explorative_latent_scale,
+                wm_explorative_latent_scale = wm_explorative_latent_scale,
+                update_normalizer = update_normalizer,
+                use_median_grad_clip = use_median_grad_clip
+            )
+
+    def _forward_rollout(
+        self,
+        initial_state: State,
+        sim_context: Tensor | None = None,
+        actor_goals: State | None = None,
+        actor_cond: Tensor | None = None,
+        references: State | None = None,
+        past_obs: State | None = None,
+        past_actions: Tensor | None = None,
+        past_mask: Tensor | None = None,
+        num_rollout_timesteps = 32,
+        *,
+        step_context: State | None = None,
+        past_step_context: State | None = None,
+        past_states: State | None = None,
+        past_actor_goals: State | None = None,
+        world_model_hidden: Tensor | list[Tensor | None] | None = None,
+        actor_hidden: Tensor | None = None,
+        world_model_embed_cache: WorldModelEmbedCache | None = None,
+        warmup_world_model_hidden: bool = True,
+        warmup_actor_hidden: bool = True,
+        detach_actor_warmup: bool = False,
+        detach_world_model_embed: bool | None = None,
+        num_explorative_rollouts: int | None = None,
+        explorative_latent_scale: float | None = None,
+        wm_explorative_latent_scale: float | None = None,
+        update_normalizer: bool | None = None,
         use_median_grad_clip: bool | None = None
     ):
         actor, world_model = self.actor, self.world_model
@@ -2653,7 +2725,10 @@ class SuperMimic(Module):
 
         structured = self.structured_actor
         if not structured and exists(explorative_latent):
-            actor_cond = safe_cat((actor_cond, explorative_latent), dim = -1)
+            if exists(actor_cond) and actor_cond.ndim == 3:
+                actor_cond = cat((actor_cond, repeat(explorative_latent, 'b d -> b t d', t = size(actor_cond, 'b [t] d'))), dim = -1)
+            else:
+                actor_cond = safe_cat((actor_cond, explorative_latent), dim = -1)
 
         explorative_kwarg = dict(explorative_latent = explorative_latent) if exists(explorative_latent) else dict()
 
@@ -2701,7 +2776,8 @@ class SuperMimic(Module):
                     p_act = self.action_history.read(act_cache) if exists(self.action_history) else None
                     p_goal = tree_map_tensor(lambda t: t[:, j], warm_goals) if exists(warm_goals) else (tree_map_tensor(lambda t: t[:, 0], actor_goals) if exists(actor_goals) else None)
                     p_wm_embed = wm_embed_cache.embed if lockstep_actor_wm_warmup else None
-                    _, actor_hidden = step_actor(p_obs, p_goal, actor_cond, p_act, wm_embed = p_wm_embed, hidden = actor_hidden, mask = step_mask)
+                    p_cond = actor_cond[:, 0] if (exists(actor_cond) and actor_cond.ndim == 3) else actor_cond
+                    _, actor_hidden = step_actor(p_obs, p_goal, p_cond, p_act, wm_embed = p_wm_embed, hidden = actor_hidden, mask = step_mask)
                     if j >= act_offset:
                         act_idx = j - act_offset
                         if exists(self.action_history):
@@ -2758,7 +2834,8 @@ class SuperMimic(Module):
                 if exists(cur_wm_embed):
                     wm_embeds.append(cur_wm_embed)
 
-                action, actor_hidden = step_actor(obs, actor_goal, actor_cond, past_action, wm_embed = cur_wm_embed, hidden = actor_hidden)
+                step_actor_cond = actor_cond[:, t] if (exists(actor_cond) and actor_cond.ndim == 3) else actor_cond
+                action, actor_hidden = step_actor(obs, actor_goal, step_actor_cond, past_action, wm_embed = cur_wm_embed, hidden = actor_hidden)
 
                 if self.has_discrete_actions:
                     if is_tensor(action) and len(self.num_discrete_actions) > 1:
