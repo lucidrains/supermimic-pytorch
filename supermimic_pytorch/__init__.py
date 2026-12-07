@@ -78,16 +78,18 @@ from supermimic_pytorch.adversarial import (
     unitree_g1_amp_features
 )
 
-from supermimic_pytorch.ttt_lora import (
-    FastLoRAState,
-    TTTAdaptResult,
-    TTT_MATRIX_PRESETS,
-    smooth_adam_grad,
-    sample_ttt_active_mask,
-    make_ttt_signal,
-    resolve_target_linears,
-    TTTLoRA,
-    WorldModelTTT,
-    ActorTTT,
-    TTTStreamingRunner
+from supermimic_pytorch.epistemic import (
+    RandomizedPrior,
+    RunningUncertaintyNormalizer,
+    EpistemicConditioner,
+    epistemic_trust,
+    ac_trust_gains,
+    ac_trust_rewards,
+    telescoping_lambda_return,
+    beta_aware_td_weights
+)
+
+from supermimic_pytorch.cem import (
+    WorldModelCEM,
+    CEMPlanOutput
 )
