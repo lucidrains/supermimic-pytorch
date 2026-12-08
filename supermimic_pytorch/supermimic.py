@@ -2541,6 +2541,8 @@ class SuperMimic(Module):
         past_step_context: State | None = None,
         past_states: State | None = None,
         past_actor_goals: State | None = None,
+        past_actor_cond: Tensor | None = None,
+        past_episode_starts: Tensor | None = None,
         world_model_hidden: Tensor | list[Tensor | None] | None = None,
         actor_hidden: Tensor | None = None,
         world_model_embed_cache: WorldModelEmbedCache | None = None,
@@ -2579,6 +2581,8 @@ class SuperMimic(Module):
                 past_step_context = past_step_context,
                 past_states = past_states,
                 past_actor_goals = past_actor_goals,
+                past_actor_cond = past_actor_cond,
+                past_episode_starts = past_episode_starts,
                 world_model_hidden = world_model_hidden,
                 actor_hidden = actor_hidden,
                 world_model_embed_cache = world_model_embed_cache,
@@ -2609,6 +2613,8 @@ class SuperMimic(Module):
         past_step_context: State | None = None,
         past_states: State | None = None,
         past_actor_goals: State | None = None,
+        past_actor_cond: Tensor | None = None,
+        past_episode_starts: Tensor | None = None,
         world_model_hidden: Tensor | list[Tensor | None] | None = None,
         actor_hidden: Tensor | None = None,
         world_model_embed_cache: WorldModelEmbedCache | None = None,
@@ -2690,8 +2696,8 @@ class SuperMimic(Module):
             elif not exists(wm_embed_cache):
                 wm_embed_cache = world_model.init_embed_cache(orig_batch, device = flat_init_state.device, dtype = flat_init_state.dtype)
 
-        initial_state, sim_context, step_context, actor_goals, past_actor_goals, actor_cond, references, past_obs, past_states, past_actions, past_mask, past_step_context, world_model_hidden, actor_hidden, wm_embed_cache = repeat_batch(
-            (initial_state, sim_context, step_context, actor_goals, past_actor_goals, actor_cond, references, past_obs, past_states, past_actions, past_mask, past_step_context, world_model_hidden, actor_hidden, wm_embed_cache),
+        initial_state, sim_context, step_context, actor_goals, past_actor_goals, actor_cond, past_actor_cond, references, past_obs, past_states, past_actions, past_mask, past_episode_starts, past_step_context, world_model_hidden, actor_hidden, wm_embed_cache = repeat_batch(
+            (initial_state, sim_context, step_context, actor_goals, past_actor_goals, actor_cond, past_actor_cond, references, past_obs, past_states, past_actions, past_mask, past_episode_starts, past_step_context, world_model_hidden, actor_hidden, wm_embed_cache),
             k
         )
 
@@ -2756,6 +2762,8 @@ class SuperMimic(Module):
             warm_mask = slice_right_at_dim(pad_right_ndim_to(past_mask, 2), past_len, dim = 1) if exists(past_mask) else None
             warm_act = slice_right_at_dim(ensure_seq(past_actions), past_len, dim = 1) if exists(past_actions) else None
             warm_goals = ensure_seq(past_actor_goals) if exists(past_actor_goals) else None
+            warm_cond = slice_right_at_dim(ensure_seq(past_actor_cond), past_len, dim = 1) if exists(past_actor_cond) else None
+            warm_resets = pad_right_ndim_to(past_episode_starts, 2).bool() if exists(past_episode_starts) else None
             act_len = size(warm_act, 'b [t] d') if exists(warm_act) else 0
             act_offset = past_len - act_len
             act_cache = self.action_history.init_cache(batch_size, self.dim_action, device = device, dtype = dtype) if exists(self.action_history) else None
@@ -2770,13 +2778,16 @@ class SuperMimic(Module):
             with (torch.no_grad() if detach_actor_warmup else nullcontext()):
                 for j in range(past_len):
                     step_mask = warm_mask[:, j] if exists(warm_mask) else None
+                    step_reset = warm_resets[:, j] if (exists(warm_resets) and j < warm_resets.shape[1]) else None
                     p_obs = tree_map_tensor(lambda t: t[:, j], norm_past_obs)
                     if exists(self.obs_history):
-                        p_obs, obs_cache = self.obs_history.step(p_obs, obs_cache, mask = step_mask)
+                        p_obs, obs_cache = self.obs_history.step(p_obs, obs_cache, mask = step_mask, reset = step_reset)
+                    if exists(self.action_history) and exists(step_reset):
+                        act_cache = self.action_history.reset(act_cache, step_reset)
                     p_act = self.action_history.read(act_cache) if exists(self.action_history) else None
                     p_goal = tree_map_tensor(lambda t: t[:, j], warm_goals) if exists(warm_goals) else (tree_map_tensor(lambda t: t[:, 0], actor_goals) if exists(actor_goals) else None)
                     p_wm_embed = wm_embed_cache.embed if lockstep_actor_wm_warmup else None
-                    p_cond = actor_cond[:, 0] if (exists(actor_cond) and actor_cond.ndim == 3) else actor_cond
+                    p_cond = warm_cond[:, j] if exists(warm_cond) else (actor_cond[:, 0] if (exists(actor_cond) and actor_cond.ndim == 3) else actor_cond)
                     _, actor_hidden = step_actor(p_obs, p_goal, p_cond, p_act, wm_embed = p_wm_embed, hidden = actor_hidden, mask = step_mask)
                     if j >= act_offset:
                         act_idx = j - act_offset
@@ -2791,6 +2802,13 @@ class SuperMimic(Module):
                                     step_context = warm_wm_sc[:, act_idx] if exists(warm_wm_sc) else None,
                                     mask = step_mask
                                 )
+
+            if exists(warm_resets) and warm_resets.shape[1] > past_len:
+                init_reset = warm_resets[:, past_len]
+                if exists(self.obs_history):
+                    obs_cache = self.obs_history.reset(obs_cache, init_reset)
+                if exists(self.action_history):
+                    act_cache = self.action_history.reset(act_cache, init_reset)
         else:
             obs_cache = self.obs_history.push(norm_past_obs, mask = past_mask) if (exists(self.obs_history) and exists(norm_past_obs)) else None
             act_cache = self.action_history.init_cache(batch_size, self.dim_action, past = past_actions, mask = past_mask, device = device, dtype = dtype) if exists(self.action_history) else None

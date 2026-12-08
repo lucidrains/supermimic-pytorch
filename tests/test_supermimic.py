@@ -1559,3 +1559,85 @@ def test_rollout_risk_aversion():
     loss_risk = sm.actor_loss(rollout.rewards, rollout.terminals, final_state = rollout.states[:, -1], baseline_value = v0)
     loss_risk.backward()
     assert has_nonzero_grads(actor) and not has_grads(wm) and not has_grads(critic)
+
+def test_stateful_actor_warmup_cond_and_episode_resets():
+    from supermimic_pytorch import HistoryWindow, StructuredActor
+
+    class StatefulActor(StructuredActor):
+        has_gru = True
+
+        def __init__(self, dim_obs = 4, dim_cmd = 2, dim_act = 2, obs_win = 3):
+            super().__init__()
+            dim_in = obs_win * dim_obs + dim_cmd
+            self.cell = nn.GRUCell(dim_in, 8)
+            self.to_action = nn.Linear(dim_in + 8, dim_act)
+            self.seen_obs = []
+            self.seen_conds = []
+
+        def forward(
+            self,
+            obs,
+            *,
+            goal = None,
+            command = None,
+            past_action = None,
+            hidden = None,
+            mask = None,
+            return_hidden = False
+        ):
+            self.seen_obs.append(obs.detach().clone())
+            self.seen_conds.append(command.detach().clone())
+
+            x = torch.cat((obs.flatten(1), command), dim = -1)
+            prev_h = hidden if exists(hidden) else torch.zeros((x.shape[0], 8), device = x.device, dtype = x.dtype)
+            next_h = self.cell(x, prev_h)
+            action = self.to_action(torch.cat((x, next_h), dim = -1))
+            return (action, next_h) if return_hidden else action
+
+    actor = StatefulActor()
+    world_model = WorldModel(
+        dim_state = 4,
+        dim_action = 2,
+        dim_sim_context = 0,
+        dim_hiddens = (32,),
+        pred_reward = True,
+        pred_terminal = True
+    )
+    supermimic = SuperMimic(
+        actor = actor,
+        world_model = world_model,
+        obs_history = HistoryWindow(3, 4, pad_mode = 'replicate'),
+        action_history = HistoryWindow(2, 2, lag = 1, pad_mode = 'zero')
+    )
+
+    init_state = torch.randn(3, 4)
+    past_obs = torch.randn(3, 4, 4)
+    past_actions = torch.randn(3, 4, 2)
+    past_cond = torch.randn(3, 4, 2)
+    cur_cond = torch.randn(3, 2)
+
+    # reset history right before init_state on rows 0 and 2 while preserving actor hidden state
+    episode_starts = torch.tensor([
+        [False, False, False, False, True],
+        [False, False, True,  False, False],
+        [False, False, False, False, True],
+    ])
+
+    rollout = supermimic(
+        init_state,
+        actor_cond = cur_cond,
+        past_obs = past_obs,
+        past_actions = past_actions,
+        past_actor_cond = past_cond,
+        past_episode_starts = episode_starts,
+        num_rollout_timesteps = 3
+    )
+
+    assert rollout.states.shape == (3, 4, 4)
+    assert torch.allclose(actor.seen_conds[0], past_cond[:, 0])
+    assert torch.allclose(actor.seen_conds[4], cur_cond)
+    assert torch.allclose(actor.seen_obs[4][0, 0], actor.seen_obs[4][0, -1])
+
+    loss = supermimic.actor_loss(rollout.rewards, rollout.terminals)
+    loss.backward()
+    assert has_nonzero_grads(actor) and not has_grads(world_model)
