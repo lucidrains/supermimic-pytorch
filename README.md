@@ -97,6 +97,19 @@ $ uv run train_ruka_hand.py
 
 <img src="./assets/ruka/ruka_convergence.png" width="500px"></img>
 
+Video-to-[RUKA-v2](https://github.com/ruka-hand-v2/RUKA-v2) hand retargeting with [WiLoR](https://arxiv.org/abs/2409.12259) - extracts 3D hand keypoints directly from raw RGB video(s) and trains a SuperMimic policy
+
+```bash
+$ uv run train_video_ruka.py
+```
+
+Or pass a video or folder of videos:
+
+```bash
+$ uv run train_video_ruka.py --videos path/to/hand.mp4
+$ uv run train_video_ruka.py --videos path/to/videos
+```
+
 [Unitree Go2](https://github.com/google-deepmind/mujoco_menagerie/tree/main/unitree_go2) quadruped experiment - tracks held-out real German Shepherd motion capture under MuJoCo rigid-body ground contact physics
 
 ```bash
@@ -367,5 +380,18 @@ $ uv run train_microduck.py
     archivePrefix = {arXiv},
     primaryClass = {cs.RO},
     url       = {https://arxiv.org/abs/2408.14472},
+}
+```
+
+```bibtex
+@inproceedings{potamias2025wilor,
+    title     = {WiLoR: End-to-end 3D Hand Localization and Reconstruction in-the-wild},
+    author    = {Rolandos Alexandros Potamias and Jinglei Zhang and Jiankang Deng and Stefanos Zafeiriou},
+    booktitle = {Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+    year      = {2025},
+    eprint    = {2409.12259},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.CV},
+    url       = {https://arxiv.org/abs/2409.12259},
 }
 ```
