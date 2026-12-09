@@ -2380,6 +2380,10 @@ class SuperMimic(Module):
         return flatten_state(full_state) if exists(full_state) else None
 
     @property
+    def actor_has_gru(self) -> bool:
+        return isinstance(self.actor, BaseActor) and self.actor.has_gru
+
+    @property
     def target_critic(self):
         return self.ema_critic.ema_model if exists(self.ema_critic) else self.critic
 
@@ -2388,6 +2392,71 @@ class SuperMimic(Module):
         if exists(self.ema_critic):
             self.ema_critic.update()
         return self
+
+    def critic_value(
+        self,
+        states: State,
+        goals: State | None = None,
+        sim_context: Tensor | None = None,
+        *,
+        critic: Module | None = None,
+        use_target: bool = False,
+        update_normalizer: bool = False
+    ) -> Tensor:
+        critic = default(critic, self.target_critic if use_target else self.critic)
+        assert exists(critic), '`critic` was not passed to `SuperMimic`'
+
+        if exists(self.critic_state_key):
+            states = select_key(states, self.critic_state_key)
+
+        if not self.structured_critic and not isinstance(critic, Critic):
+            states = flatten_state(states)
+
+        if exists(goals):
+            goals = flatten_state(goals)
+
+        norm_kwarg = dict(update_normalizer = update_normalizer) if isinstance(critic, Critic) else dict()
+        return critic(states, goals, sim_context, **norm_kwarg)
+
+    def call_actor(
+        self,
+        obs_in,
+        goal_in = None,
+        cond_in = None,
+        past_act_in = None,
+        *,
+        wm_embed = None,
+        explorative_latent = None,
+        hidden = None,
+        reset = None,
+        mask = None
+    ):
+        actor = self.actor
+        actor_has_gru = self.actor_has_gru
+        actor_has_wm_embed = isinstance(actor, BaseActor) and actor.has_wm_embed
+
+        if actor_has_gru and exists(reset) and exists(hidden):
+            hidden = actor.reset_hidden(hidden, reset)
+
+        gru_kw = dict(hidden = hidden, return_hidden = True) if actor_has_gru else dict()
+        if actor_has_gru and exists(mask):
+            gru_kw['mask'] = mask
+
+        wm_feat = self.world_model_embed_encoder(wm_embed) if (exists(wm_embed) and exists(self.world_model_embed_encoder)) else wm_embed
+        wm_kw = dict(wm_embed = wm_feat) if (exists(wm_feat) and actor_has_wm_embed) else dict()
+        extra_wm = wm_feat if (exists(wm_feat) and not actor_has_wm_embed) else None
+        explorative_kw = dict(explorative_latent = explorative_latent) if exists(explorative_latent) else dict()
+
+        if self.structured_actor:
+            res = actor(obs_in, goal = goal_in, command = cond_in, past_action = past_act_in, **explorative_kw, **wm_kw, **gru_kw)
+        else:
+            res = actor(compact(flatten_window(obs_in), flatten_window(past_act_in), flatten_window(goal_in), flatten_window(cond_in), extra_wm), **wm_kw, **gru_kw)
+
+        return res if actor_has_gru else (res, None)
+
+    def policy_optimizer(self, **kwargs):
+        from supermimic_pytorch.policy_opt import PolicyOptimizer
+        return PolicyOptimizer(self, **kwargs)
 
     def maybe_one_hot_actions(self, actions, dtype):
         if exists(actions) and self.has_discrete_actions and not actions.is_floating_point():
@@ -2628,7 +2697,7 @@ class SuperMimic(Module):
         update_normalizer: bool | None = None,
         use_median_grad_clip: bool | None = None
     ):
-        actor, world_model = self.actor, self.world_model
+        world_model = self.world_model
         k = default(num_explorative_rollouts, self.num_explorative_rollouts)
         assert k >= 1
 
@@ -2645,8 +2714,7 @@ class SuperMimic(Module):
             else:
                 self.obs_normalizer.init_stats(init_obs)
 
-        actor_has_gru = isinstance(actor, BaseActor) and actor.has_gru
-        actor_has_wm_embed = isinstance(actor, BaseActor) and actor.has_wm_embed
+        actor_has_gru = self.actor_has_gru
         world_model_has_gru = world_model.has_gru
         assert actor_has_gru or not exists(actor_hidden), '`actor_hidden` passed to a non-recurrent actor'
         assert world_model_has_gru or not exists(world_model_hidden), '`world_model_hidden` passed to a non-recurrent world model'
@@ -2736,22 +2804,8 @@ class SuperMimic(Module):
             else:
                 actor_cond = safe_cat((actor_cond, explorative_latent), dim = -1)
 
-        explorative_kwarg = dict(explorative_latent = explorative_latent) if exists(explorative_latent) else dict()
-
         def step_actor(obs_in, goal_in, cond_in, past_act_in, *, wm_embed = None, hidden = None, mask = None):
-            gru_kw = dict(hidden = hidden, return_hidden = True) if actor_has_gru else dict()
-            if actor_has_gru and exists(mask):
-                gru_kw['mask'] = mask
-
-            wm_feat = self.world_model_embed_encoder(wm_embed) if (exists(wm_embed) and exists(self.world_model_embed_encoder)) else wm_embed
-            wm_kw = dict(wm_embed = wm_feat) if (exists(wm_feat) and actor_has_wm_embed) else dict()
-            extra_wm = wm_feat if (exists(wm_feat) and not actor_has_wm_embed) else None
-
-            if structured:
-                res = actor(obs_in, goal = goal_in, command = cond_in, past_action = past_act_in, **explorative_kwarg, **wm_kw, **gru_kw)
-            else:
-                res = actor(compact(flatten_window(obs_in), flatten_window(past_act_in), flatten_window(goal_in), flatten_window(cond_in), extra_wm), **wm_kw, **gru_kw)
-            return res if actor_has_gru else (res, None)
+            return self.call_actor(obs_in, goal_in, cond_in, past_act_in, wm_embed = wm_embed, explorative_latent = explorative_latent, hidden = hidden, mask = mask)
 
         norm_past_obs = self.obs_normalizer.normalize(past_obs) if (exists(self.obs_normalizer) and exists(past_obs)) else past_obs
         obs_cache = act_cache = None

@@ -26,6 +26,14 @@ from supermimic_pytorch.supermimic import (
     EnsemblePredictions
 )
 
+from supermimic_pytorch.policy_opt import (
+    PolicyOptimizer,
+    PolicyAction,
+    PolicyRollout,
+    PolicyOptLosses,
+    PolicyOptStats
+)
+
 from supermimic_pytorch.ensemble import (
     WorldModelEnsemble
 )
