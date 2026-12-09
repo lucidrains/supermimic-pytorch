@@ -161,12 +161,13 @@ class WorldModelEnsemble(WorldModelEmbedMixin, Module):
             reward_std = ensemble_std(stacked_rewards, self.std_eps)
 
         mean_contacts = torch.stack([p.contacts for p in preds], dim = 0).mean(dim = 0) if exists(preds[0].contacts) else None
+        mean_embed = torch.stack([p.embed for p in preds], dim = 0).mean(dim = 0) if exists(preds[0].embed) else None
 
         epistemic = self.state_uncertainty_weight * state_std
         if exists(reward_std) and self.reward_uncertainty_weight > 0.:
             epistemic = epistemic + self.reward_uncertainty_weight * reward_std
 
-        return EnsemblePredictions(mean_state, mean_terminal, mean_reward, state_std, reward_std, epistemic, mean_contacts)
+        return EnsemblePredictions(mean_state, mean_terminal, mean_reward, state_std, reward_std, epistemic, mean_contacts, mean_embed)
 
     def rollout(
         self,
@@ -264,7 +265,7 @@ class WorldModelEnsemble(WorldModelEmbedMixin, Module):
         if exists(random_idx) and not (return_hidden and self.has_gru):
             member, m_h = self.members[random_idx], hiddens[random_idx]
             pred = member(state, action, sim_context, step_context = step_context, **kwargs, **gru_kwargs(member, m_h, False, reset = reset))
-            out = EnsemblePredictions(pred.state, pred.terminal, pred.reward, None, None, None, pred.contacts)
+            out = EnsemblePredictions(pred.state, pred.terminal, pred.reward, None, None, None, pred.contacts, pred.embed)
             return (out, [None] * self.num_members) if return_hidden else out
 
         preds, next_hiddens = [], []
@@ -278,7 +279,7 @@ class WorldModelEnsemble(WorldModelEmbedMixin, Module):
 
         if exists(random_idx):
             p = preds[random_idx]
-            return EnsemblePredictions(p.state, p.terminal, p.reward, None, None, None, p.contacts), next_hiddens
+            return EnsemblePredictions(p.state, p.terminal, p.reward, None, None, None, p.contacts, p.embed), next_hiddens
 
         agg = self.aggregate_predictions(preds)
         return (agg, next_hiddens) if return_hidden else agg

@@ -1641,3 +1641,66 @@ def test_stateful_actor_warmup_cond_and_episode_resets():
     loss = supermimic.actor_loss(rollout.rewards, rollout.terminals)
     loss.backward()
     assert has_nonzero_grads(actor) and not has_grads(world_model)
+
+@pytest.mark.parametrize('wm_kind', ('mlp', 'latent', 'ensemble'))
+def test_world_model_prediction_and_rollout_embeds(wm_kind):
+    from supermimic_pytorch import LatentWorldModel, WorldModelEnsemble
+
+    torch.manual_seed(0)
+    batch, horizon, dim_state, dim_action, dim_embed = 4, 5, 8, 2, 24
+
+    def make_mlp_wm():
+        return WorldModel(
+            dim_state = dim_state,
+            dim_action = dim_action,
+            dim_sim_context = 0,
+            dim_hiddens = (32, dim_embed),
+            pred_reward = True,
+            pred_terminal = True
+        )
+
+    if wm_kind == 'mlp':
+        wm = make_mlp_wm()
+    elif wm_kind == 'latent':
+        wm = LatentWorldModel(
+            state_encoder = MLP(dim_state, 32, 12),
+            state_decoder = MLP(12, 32, dim_state),
+            dim_state = dim_state,
+            dim_action = dim_action,
+            dim_sim_context = 0,
+            dim_latent = 12,
+            dim_hiddens = (32, dim_embed),
+            pred_reward = True,
+            pred_terminal = True
+        )
+    else:
+        wm = WorldModelEnsemble(make_mlp_wm, num_members = 2, bootstrap_resample = False)
+
+    s0 = torch.randn(batch, dim_state)
+    actions = torch.randn(batch, horizon, dim_action)
+    next_states = torch.randn(batch, horizon, dim_state)
+
+    pred = wm(s0, actions[:, 0])
+    assert pred.embed is not None and pred.embed.shape == (batch, dim_embed)
+
+    wm_loss, all_preds, _ = wm.rollout(s0, actions, next_states)
+    assert len(all_preds) == horizon
+    assert all(p.embed.shape == (batch, dim_embed) for p in all_preds)
+    wm_loss.backward()
+    wm.zero_grad()
+
+    actor = MLP(dim_state, 32, dim_action, activation = nn.GELU())
+    sm = SuperMimic(actor = actor, world_model = wm)
+    rollout = sm(s0, num_rollout_timesteps = horizon)
+
+    assert rollout.embeds is not None and rollout.embeds.shape == (batch, horizon, dim_embed)
+    assert rollout.embeds.requires_grad
+
+    # downstream differentiable head off rollout.embeds trains actor while keeping world model frozen
+    proj = nn.Linear(dim_embed, 6)
+    target = torch.randn(batch, 1, 6)
+    embed_rewards = -(proj(rollout.embeds) - target).square().mean(dim = -1)
+    actor_loss = sm.actor_loss(embed_rewards, rollout.terminals)
+    actor_loss.backward()
+
+    assert has_nonzero_grads(actor) and not has_grads(wm)

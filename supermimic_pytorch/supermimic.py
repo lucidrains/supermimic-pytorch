@@ -1351,8 +1351,8 @@ def resolve_drop_mask(drop_mask, batch: int, device, has_null: bool, msg: str) -
 
 WorldModelEmbedCache = namedtuple('WorldModelEmbedCache', ('embed', 'hidden'))
 
-Predictions = namedtuple('Predictions', ('state', 'terminal', 'reward', 'contacts'), defaults = (None,))
-EnsemblePredictions = namedtuple('EnsemblePredictions', ('state', 'terminal', 'reward', 'state_std', 'reward_std', 'epistemic_uncertainty', 'contacts'), defaults = (None,))
+Predictions = namedtuple('Predictions', ('state', 'terminal', 'reward', 'contacts', 'embed'), defaults = (None, None))
+EnsemblePredictions = namedtuple('EnsemblePredictions', ('state', 'terminal', 'reward', 'state_std', 'reward_std', 'epistemic_uncertainty', 'contacts', 'embed'), defaults = (None, None))
 
 Losses = namedtuple('Losses', ('state', 'terminal', 'reward', 'contact'), defaults = (None,))
 
@@ -2131,7 +2131,7 @@ class WorldModel(BaseWorldModel):
         # outputs
 
         reconstitute = identity if is_obs_only else inverse_state
-        pred = Predictions(reconstitute(pred_next_state), pred_terminal, pred_reward, pred_contacts)
+        pred = Predictions(reconstitute(pred_next_state), pred_terminal, pred_reward, pred_contacts, embed)
 
         # maybe loss
 
@@ -2178,7 +2178,7 @@ class WorldModel(BaseWorldModel):
 
 # main class
 
-Rollout = namedtuple('Rollout', ('states', 'actions', 'terminals', 'rewards', 'uncertainties', 'contacts', 'world_model_embeds'), defaults = (None, None, None))
+Rollout = namedtuple('Rollout', ('states', 'actions', 'terminals', 'rewards', 'uncertainties', 'contacts', 'world_model_embeds', 'embeds'), defaults = (None, None, None, None))
 
 class SuperMimic(Module):
     def __init__(
@@ -2815,7 +2815,7 @@ class SuperMimic(Module):
 
         # rollout actor within frozen world model
 
-        states, actions, rewards, terminals, uncertainties, contacts, wm_embeds = [state], [], [], [], [], [], []
+        states, actions, rewards, terminals, uncertainties, contacts, wm_embeds, embeds = [state], [], [], [], [], [], [], []
 
         probe_actions = torch.is_grad_enabled() and self.should_median_grad_clip(num_rollout_timesteps, use_median_grad_clip)
         action_probe = None
@@ -2912,6 +2912,7 @@ class SuperMimic(Module):
                 rewards.append(pred.reward)
                 terminals.append(pred.terminal)
                 contacts.append(pred.contacts)
+                embeds.append(getattr(pred, 'embed', None))
                 if isinstance(pred, EnsemblePredictions):
                     uncertainties.append(pred.epistemic_uncertainty)
 
@@ -2920,6 +2921,7 @@ class SuperMimic(Module):
         uncertainties = rearrange(uncertainties, 't b -> b t') if uncertainties and exists(uncertainties[0]) else None
         contacts = rearrange(contacts, 't b c -> b t c') if contacts and exists(contacts[0]) else None
         wm_embeds = rearrange(wm_embeds, 't b d -> b t d') if wm_embeds else None
+        embeds = rearrange(embeds, 't b d -> b t d') if embeds and exists(embeds[0]) else None
 
         if exists(self.reward_fn) or exists(self.termination_fn):
             next_states = tree_map_tensor(lambda x: x[:, 1:], states)
@@ -2943,4 +2945,4 @@ class SuperMimic(Module):
 
         self._action_probe = action_probe
 
-        return Rollout(states, actions, terminals, rewards, uncertainties, contacts, wm_embeds)
+        return Rollout(states, actions, terminals, rewards, uncertainties, contacts, wm_embeds, embeds)

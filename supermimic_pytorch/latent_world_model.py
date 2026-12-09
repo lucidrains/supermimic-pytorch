@@ -57,7 +57,7 @@ def compact(*arr):
 
 # predictions
 
-Predictions = namedtuple('Predictions', ('state', 'latent', 'terminal', 'reward', 'contacts'), defaults = (None,))
+Predictions = namedtuple('Predictions', ('state', 'latent', 'terminal', 'reward', 'contacts', 'embed'), defaults = (None, None))
 
 Losses = namedtuple('Losses', ('state', 'latent', 'recon', 'terminal', 'reward', 'contact'), defaults = (None,))
 
@@ -527,7 +527,7 @@ class LatentWorldModel(BaseWorldModel):
 
         # outputs
 
-        pred = Predictions(reconstitute(pred_next_state), pred_latent, pred_terminal, pred_reward, pred_contacts)
+        pred = Predictions(reconstitute(pred_next_state), pred_latent, pred_terminal, pred_reward, pred_contacts, embed)
 
         # maybe loss
 
