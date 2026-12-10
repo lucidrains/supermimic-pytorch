@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">= 3.10"
 # dependencies = [
-#     "supermimic-pytorch>=0.3.0",
+#     "supermimic-pytorch>=0.3.1",
 #     "memmap-replay-buffer>=0.3.0",
 #     "mujoco>=3.2",
 #     "ema-pytorch>=0.8.3",
@@ -232,10 +232,22 @@ class MicroDuckEnvs:
 
 # differentiable reward & fall termination (zero gait priors)
 
-def microduck_termination(next_states: Tensor, references = None) -> Tensor:
-    p_tilt = torch.sigmoid((0.60 - (-next_states[..., 2])) * 18.0)
-    p_low = torch.sigmoid((0.078 - next_states[..., 37]) * 80.0)
+def microduck_termination(
+    next_states: Tensor,
+    references = None,
+    *,
+    tilt_thresh = 0.60,
+    tilt_sharpness = 18.0,
+    height_thresh = 0.078,
+    height_sharpness = 80.0
+) -> Tensor:
+    p_tilt = torch.sigmoid((tilt_thresh - (-next_states[..., 2])) * tilt_sharpness)
+    p_low = torch.sigmoid((height_thresh - next_states[..., 37]) * height_sharpness)
     return (1.0 - (1.0 - p_tilt) * (1.0 - p_low)).clamp(0.0, 1.0)
+
+def microduck_termination_gate(next_states: Tensor, references = None) -> Tensor:
+    # calibrated to MicroDuckEnvs fall threshold (upright < 0.5 or trunk_h < 0.06) so SM & PPO share the same V(s) scale
+    return microduck_termination(next_states, tilt_thresh = 0.52, tilt_sharpness = 35.0, height_thresh = 0.062, height_sharpness = 180.0)
 
 class MicroDuckReward(Module):
     def __init__(self, command: tuple[float, float] = COMMAND_DEFAULT):
@@ -436,26 +448,35 @@ def save_convergence_plot(history: list[dict], out_path: Path, *, method_label =
     if len(history) < 2:
         return
 
-    sm_hist = [h for h in history if h.get('phase', 'supermimic') == 'supermimic']
-    po_hist = [h for h in history if h.get('phase', 'supermimic') != 'supermimic']
-    has_po = len(po_hist) > 0
-    transition_k = (po_hist[0]['env_steps'] / 1000.0) if has_po else None
-    max_k = history[-1]['env_steps'] / 1000.0
+    # group consecutive history entries into contiguous phase segments
+    segments = []
+    for h in history:
+        p = h.get('phase', 'supermimic')
+        if not segments or segments[-1][0] != p:
+            seg = [segments[-1][1][-1], h] if segments else [h]
+            segments.append((p, seg))
+        else:
+            segments[-1][1].append(h)
+
+    has_po = any(p != 'supermimic' for p, _ in segments)
+    is_alternating = len(segments) > 2
 
     def plot_metric(ax, key, *, scale = 1.0, sm_color = '#1f77b4', po_color = '#d62728', label_base = '', marker = 'o', ls = '-', baseline = False):
-        if sm_hist:
-            xs = [h['env_steps'] / 1000.0 for h in sm_hist]
-            ys = [h[key] * scale for h in sm_hist]
-            ax.plot(xs, ys, ls = ls, marker = marker, ms = 3, color = sm_color, label = f'{label_base} (SuperMimic)' if has_po else label_base)
-        if po_hist:
-            xs = [h['env_steps'] / 1000.0 for h in po_hist]
-            ys = [h[key] * scale for h in po_hist]
-            ax.plot(xs, ys, ls = ls, marker = marker, ms = 3, color = po_color, label = f'{label_base} ({method_label})')
-            if baseline:
-                ax.axhline(ys[0], color = sm_color, ls = ':', alpha = 0.7, lw = 1.3)
-                ax.scatter([xs[0]], [ys[0]], color = sm_color, marker = '*', s = 70, zorder = 5)
+        seen = set()
+        for seg_idx, (p, seg) in enumerate(segments):
+            is_sm = p == 'supermimic'
+            tag = 'sm' if is_sm else 'po'
+            lbl = None
+            if tag not in seen:
+                seen.add(tag)
+                lbl = f'{label_base} ({"SuperMimic" if is_sm else method_label})' if has_po else label_base
+            xs = [h['env_steps'] / 1000.0 for h in seg]
+            ys = [h[key] * scale for h in seg]
+            ax.plot(xs, ys, ls = ls, marker = marker, ms = 3, color = sm_color if is_sm else po_color, label = lbl)
+            if baseline and seg_idx > 0:
+                ax.scatter([xs[0]], [ys[0]], color = '#333333', marker = '*', s = 55, zorder = 5)
 
-    fig, axes = plt.subplots(2, 3, figsize = (14, 7.2), dpi = 150)
+    fig, axes = plt.subplots(2, 3, figsize = (14.5, 7.6), dpi = 150)
 
     # 1. episode return (true MicroDuckReward objective)
     plot_metric(axes[0, 0], 'ev_return', label_base = 'Episode Return', baseline = True)
@@ -483,31 +504,54 @@ def save_convergence_plot(history: list[dict], out_path: Path, *, method_label =
     plot_metric(axes[1, 1], 'ev_da_rms', sm_color = '#8d99ae', po_color = '#6c757d', label_base = 'Action Δ RMS', marker = 's', ls = '--')
     axes[1, 1].set(title = 'Forward Speed & Action Smoothness', xlabel = 'Env steps (k)', ylabel = 'm/s / RMS')
 
-    # 6. phase diagnostics (wm loss vs HPO std / max log ratio)
+    # 6. phase diagnostics (continuous WM loss across both phases + critic R^2 + action std)
     ax_diag = axes[1, 2]
-    if sm_hist:
-        xs = [h['env_steps'] / 1000.0 for h in sm_hist]
-        ax_diag.plot(xs, [h.get('wm_loss', 0.0) for h in sm_hist], '-o', ms = 3, color = '#1f77b4', label = 'WM loss')
-    if po_hist:
-        po_steps = [h for h in po_hist if 'action_std' in h]
+    wm_pts = [h for h in history if h.get('wm_loss', 0.) > 0.]
+    if wm_pts:
+        ax_diag.plot([h['env_steps'] / 1000.0 for h in wm_pts], [h['wm_loss'] for h in wm_pts], '-o', ms = 3, color = '#1f77b4', label = 'WM loss (co-trained)')
+    po_steps = [h for h in history if h.get('phase', 'supermimic') != 'supermimic' and 'action_std' in h]
+    if po_steps:
         xs = [h['env_steps'] / 1000.0 for h in po_steps]
         ax_diag.plot(xs, [h['action_std'] for h in po_steps], '-o', ms = 3, color = '#d62728', label = f'{method_label} action std')
-        if po_steps and any(h.get('wm_loss', 0.) > 0. for h in po_steps):
-            ax_diag.plot(xs, [h.get('wm_loss', 0.) for h in po_steps], '-^', ms = 3, color = '#1f77b4', alpha = 0.8, label = f'WM loss ({method_label})')
-        if po_steps and 'critic_ev' in po_steps[0]:
+        if 'critic_ev' in po_steps[0]:
             ax_diag.plot(xs, [h['critic_ev'] for h in po_steps], '--s', ms = 3, color = '#2a9d8f', label = 'Critic explained var (R²)')
         else:
             ax_diag.plot(xs, [h['max_abs_log_ratio'] for h in po_steps], '--s', ms = 3, color = '#f4a261', label = 'Max |log ratio|')
     ax_diag.set(title = 'Training Diagnostics', xlabel = 'Env steps (k)', ylabel = 'Value')
 
-    for ax in axes.flat:
-        if exists(transition_k):
-            ax.axvline(transition_k, color = '#333333', ls = '-.', lw = 1.2, alpha = 0.85)
-            ax.axvspan(transition_k, max_k, color = '#d62728', alpha = 0.04)
-        ax.legend(fontsize = 7.5, loc = 'best')
+    # shade alternating phases, draw transition lines, and label bands on top row
+    counts = dict(sm = 0, po = 0)
+    band_labels = []
+    for p, _ in segments:
+        k = 'sm' if p == 'supermimic' else 'po'
+        counts[k] += 1
+        name = 'WM' if k == 'sm' else method_label
+        band_labels.append(f'{name} #{counts[k]}' if is_alternating else name)
+
+    for ax_idx, ax in enumerate(axes.flat):
+        if ax_idx == 0 and is_alternating:
+            y_lo, y_hi = ax.get_ylim()
+            ax.set_ylim(y_lo, y_lo + 1.13 * (y_hi - y_lo))
+        for seg_idx, ((p, seg), blbl) in enumerate(zip(segments, band_labels)):
+            x0 = seg[0]['env_steps'] / 1000.0
+            x1 = seg[-1]['env_steps'] / 1000.0
+            if seg_idx > 0:
+                ax.axvline(x0, color = '#333333', ls = '-.', lw = 1.0, alpha = 0.7)
+            if p != 'supermimic':
+                ax.axvspan(x0, x1, color = '#d62728', alpha = 0.05)
+            elif is_alternating:
+                ax.axvspan(x0, x1, color = '#1f77b4', alpha = 0.04)
+            if ax_idx == 0 and is_alternating and x1 > x0:
+                ax.text(0.5 * (x0 + x1), 0.975, blbl, transform = ax.get_xaxis_transform(), ha = 'center', va = 'top', fontsize = 7.2, fontweight = 'bold', color = '#1f77b4' if p == 'supermimic' else '#d62728', alpha = 0.9, bbox = dict(boxstyle = 'round,pad=0.15', fc = 'white', ec = 'none', alpha = 0.75))
+        ax.legend(fontsize = 7.5, loc = 'lower right' if (ax_idx == 0 and is_alternating) else 'best')
         ax.grid(alpha = 0.3)
 
-    title = f'SuperMimic → {method_label} Policy Optimization (MicroDuck Bipedal Gait)' if has_po else 'SuperMimic MicroDuck — Zero-Prior Bipedal Gait'
+    if is_alternating:
+        title = f'Alternating SuperMimic (WM+BPTT) ↔ {method_label} (Co-trained WM + Critic) — MicroDuck'
+    elif has_po:
+        title = f'SuperMimic → {method_label} Policy Optimization (MicroDuck Bipedal Gait)'
+    else:
+        title = 'SuperMimic MicroDuck — Zero-Prior Bipedal Gait'
     fig.suptitle(title, fontsize = 12, fontweight = 'bold')
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches = 'tight')
@@ -518,7 +562,9 @@ def save_convergence_plot(history: list[dict], out_path: Path, *, method_label =
 def train(
     out_dir = './results_microduck',
     seed = 42,
+    num_cycles = 1,
     num_iterations = 200,
+    sm_continue_iterations = 40,
     num_envs = 16,
     horizon = 400,
     wm_horizon = 16,
@@ -528,12 +574,16 @@ def train(
     warmup_wm_updates = 350,
     collect_steps = 32,
     wm_updates = 16,
+    sm_continue_wm_updates = 8,
     policy_updates = 4,
     critic_updates = 4,
     obs_window = 6,
     action_window = 3,
     wm_weight_decay = 1e-2,
     actor_lr = 3e-4,
+    sm_continue_lr = 4e-5,
+    sm_kl_weight = 3.0,
+    critic_state_noise: float | None = None,
     risk_aversion = 0.5,
     eval_every = 10,
     save_video = True,
@@ -544,10 +594,18 @@ def train(
     hpo_lr = 1e-4,
     hpo_init_std = 0.06,
     hpo_critic_warmup = 8,
-    hpo_wm_updates = 4,
+    hpo_critic_target_ev: float | None = None,
+    hpo_wm_updates: int | None = None,
+    hpo_wm_replay_ratio: float | None = None,
     hpo_eval_every = 10,
     device: str | None = None,
 ):
+    alternating = num_cycles > 1
+    critic_state_noise = (0.03 if alternating else 0.0) if critic_state_noise is None else critic_state_noise
+    hpo_critic_target_ev = (0.75 if alternating else None) if hpo_critic_target_ev is None else hpo_critic_target_ev
+    hpo_wm_updates = (8 if alternating else 4) if hpo_wm_updates is None else hpo_wm_updates
+    hpo_wm_replay_ratio = (0.5 if alternating else 0.0) if hpo_wm_replay_ratio is None else hpo_wm_replay_ratio
+
     dev = select_device(device)
     torch.manual_seed(seed); np.random.seed(seed)
     out_path = Path(out_dir); out_path.mkdir(parents = True, exist_ok = True)
@@ -568,6 +626,7 @@ def train(
         dim_state = DIM_STATE, dim_goal = 0, dim_sim_context = 0,
         dim_hiddens = (256, 256), activation = SiLU(), normed_mlp = True,
         state_normalizer = world_model.state_normalizer,
+        state_noise_scale = critic_state_noise,
     ).to(dev)
     reward_fn = MicroDuckReward().to(dev)
 
@@ -576,7 +635,8 @@ def train(
         use_ema_critic = True, critic_ema_decay = 0.99,
         state_to_obs = lambda s, _: s[..., :DIM_PROPRIO],
         obs_history = actor.obs_history, action_history = actor.action_history,
-        obs_normalizer = True, reward_fn = reward_fn, termination_fn = microduck_termination,
+        obs_normalizer = True, reward_fn = reward_fn,
+        termination_fn = microduck_termination_gate if alternating else microduck_termination,
         discount_factor = 0.99, observation_noise_scale = 0.01,
         use_median_grad_clip = True, risk_aversion = risk_aversion,
     ).to(dev)
@@ -594,6 +654,7 @@ def train(
         supermimic.obs_normalizer.load_state_dict(ckpt['obs_normalizer'])
         if 'critic' in ckpt:
             critic.load_state_dict(ckpt['critic'])
+            supermimic.sync_ema_critic()
             critic_loaded = True
         if 'world_model' in ckpt:
             world_model.load_state_dict(ckpt['world_model'])
@@ -631,197 +692,324 @@ def train(
             **extra,
         ), path)
 
-    # phase 1: SuperMimic world-model BPTT
+    # persistent shared replay buffer & world model trainer across all alternating cycles
 
-    sm_final = None
-    wm_trainer = None
+    buffer = StreamReplayBuffer(
+        num_streams = num_envs, capacity = 240_000 if alternating else 160_000,
+        fields = dict(state = ('float', DIM_STATE), action = ('float', NUM_JOINTS), next_state = ('float', DIM_STATE), contacts = ('float', NUM_FEET), terminal = 'float', is_real = ('bool', (), False)),
+    )
+    real_only = dict(is_real = True)
+    recent_mix = [(0.5, dict(max_age = 40_000)), (0.5, dict())]
+    wm_fit_kwargs = dict(batch_size = batch_size, horizon = wm_horizon, fields = ('state', 'action', 'next_state', 'contacts'), sample_kwargs = dict(mixture = recent_mix))
 
-    if num_iterations > 0:
-        wm_trainer = WorldModelTrainer(
-            world_model,
-            lr = 5e-4,
-            weight_decay = wm_weight_decay,
-            lr_end = 5e-5,
-            total_steps = warmup_wm_updates + num_iterations * wm_updates
-        )
-        actor_opt = AdamW(actor.parameters(), lr = actor_lr, betas = (0.9, 0.95), weight_decay = 1e-5)
-        actor_sched = CosineAnnealingLR(actor_opt, T_max = num_iterations * policy_updates, eta_min = actor_lr * 0.1)
-        critic_opt = AdamW(critic.parameters(), lr = 3e-4, weight_decay = 1e-5)
+    wm_total_steps = warmup_wm_updates + max(1, num_iterations) * wm_updates
+    wm_trainer = WorldModelTrainer(
+        world_model,
+        lr = 5e-5 if (num_iterations == 0 and exists(resume_from)) else 5e-4,
+        weight_decay = wm_weight_decay,
+        lr_end = 5e-5,
+        total_steps = wm_total_steps,
+    )
+    critic_opt = AdamW(critic.parameters(), lr = 3e-4, weight_decay = 1e-5)
+    deploy = MicroDuckDeployPolicy(actor, supermimic.obs_normalizer, num_envs, dev, noise = 0.18)
 
-        buffer = StreamReplayBuffer(
-            num_streams = num_envs, capacity = 160_000,
-            fields = dict(state = ('float', DIM_STATE), action = ('float', NUM_JOINTS), next_state = ('float', DIM_STATE), contacts = ('float', NUM_FEET), terminal = 'float', is_real = ('bool', (), False)),
-        )
-        real_only, recent_mix = dict(is_real = True), [(0.5, dict(max_age = 40_000)), (0.5, dict())]
-        deploy = MicroDuckDeployPolicy(actor, supermimic.obs_normalizer, num_envs, dev, noise = 0.18)
+    def collect_sm(n_steps: int, *, random = False, noise = 0.18, pad_terminals = True):
+        nonlocal total_steps
+        deploy.noise = noise
+        with temp_eval(actor), torch.no_grad():
+            for _ in range(n_steps):
+                cur_s = train_envs.states.copy()
+                if not random:
+                    supermimic.obs_normalizer.init_stats(as_tensor(cur_s[:, :DIM_PROPRIO], device = dev))
+                act_np = deploy(as_tensor(cur_s, device = dev), random = random).cpu().numpy()
+                next_s, next_c, term, trunc = train_envs.step(act_np, auto_reset = True)
+                done = term | trunc
+                for i in range(num_envs):
+                    buffer.store_step(i, state = cur_s[i], action = act_np[i], next_state = next_s[i], contacts = next_c[i], terminal = float(term[i]), is_real = True)
+                    if pad_terminals and term[i]:
+                        for _ in range(wm_horizon - 1):
+                            buffer.store_step(i, state = next_s[i], action = np.zeros(NUM_JOINTS, dtype = np.float32), next_state = next_s[i], contacts = next_c[i], terminal = 1.0, is_real = False)
+                    if done[i]:
+                        buffer.end_episode(i)
+                total_steps += num_envs
+                if done.any():
+                    deploy.reset(as_tensor(done, device = dev))
 
-        def collect(n_steps: int, *, random = False, noise = 0.18):
-            nonlocal total_steps
-            deploy.noise = noise
-            with temp_eval(actor), torch.no_grad():
-                for _ in range(n_steps):
-                    cur_s = train_envs.states.copy()
-                    if not random:
-                        supermimic.obs_normalizer.init_stats(as_tensor(cur_s[:, :DIM_PROPRIO], device = dev))
-                    act_np = deploy(as_tensor(cur_s, device = dev), random = random).cpu().numpy()
-                    next_s, next_c, term, trunc = train_envs.step(act_np, auto_reset = True)
-                    done = term | trunc
-                    for i in range(num_envs):
-                        buffer.store_step(i, state = cur_s[i], action = act_np[i], next_state = next_s[i], contacts = next_c[i], terminal = float(term[i]), is_real = True)
-                        if term[i]:
-                            for _ in range(wm_horizon - 1):
-                                buffer.store_step(i, state = next_s[i], action = np.zeros(NUM_JOINTS, dtype = np.float32), next_state = next_s[i], contacts = next_c[i], terminal = 1.0, is_real = False)
-                        if done[i]:
-                            buffer.end_episode(i)
-                    total_steps += num_envs
-                    if done.any():
-                        deploy.reset(as_tensor(done, device = dev))
+    def store_po_rollout(rollout):
+        s, a, ns = (t.detach().cpu().numpy() for t in (rollout.states, rollout.env_actions, rollout.next_states))
+        c = rollout.contacts.detach().cpu().numpy() if exists(rollout.contacts) else np.zeros((*s.shape[:2], NUM_FEET), dtype = np.float32)
+        term = rollout.terminated.detach().cpu().numpy()
+        done = term | (rollout.truncated.detach().cpu().numpy() if exists(rollout.truncated) else False)
+        is_real = np.ones(s.shape[0], dtype = bool)
 
-        wm_fit_kwargs = dict(batch_size = batch_size, horizon = wm_horizon, fields = ('state', 'action', 'next_state', 'contacts'), sample_kwargs = dict(mixture = recent_mix))
+        for t in range(s.shape[1]):
+            buffer.store_steps(state = s[:, t], action = a[:, t], next_state = ns[:, t], contacts = c[:, t], terminal = term[:, t].astype(np.float32), is_real = is_real, end_episodes = done[:, t])
 
-        collect(warmup_steps, random = not exists(resume_from), noise = 0.06 if exists(resume_from) else 0.18)
-        if not exists(resume_from):
-            supermimic.obs_normalizer.update(buffer.sample(min(2048, total_steps), filter_fields = real_only, fields = ('state',), device = dev)['state'][:, :DIM_PROPRIO])
-        wm_loss = wm_trainer.fit(buffer, warmup_wm_updates, **wm_fit_kwargs)
+    def sample_wm_replay(bs: int, h: int):
+        return buffer.sample(bs, horizon = h, to_named_tuple = ('state', 'action', 'next_state', 'contacts'), mixture = recent_mix, device = dev)
 
-        best_score = -float('inf')
-        seed_horizon = max(obs_window, action_window + 1)
+    def get_state():
+        return train_envs.states
 
-        def log_eval(it: int):
-            nonlocal best_score
-            ev = evaluate_microduck(mj_model, ema_actor.ema_model, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
-            elapsed = time.perf_counter() - t0
-            history.append(dict(phase = 'supermimic', iteration = it, env_steps = total_steps, elapsed_s = round(elapsed, 1), wm_loss = round(wm_loss, 5), **ev))
-            print(f'[SuperMimic] it {it:3d} | steps {total_steps:6d} | wm {wm_loss:.4f} | {format_gait(ev)} | {elapsed:5.1f}s', flush = True)
-            score = gait_score(ev)
-            if score > best_score:
-                best_score = score
-                save_ckpt(ckpt_path, ema_actor.ema_model)
+    def step_env(actions: Tensor):
+        nonlocal total_steps
+        next_s, next_c, term, trunc = train_envs.step(actions.cpu().numpy(), auto_reset = True)
+        total_steps += num_envs
+        return next_s, None, term, trunc, dict(contacts = next_c)
 
-        log_eval(0)
-
-        for it in range(1, num_iterations + 1):
-            frac = (it - 1) / max(1, num_iterations - 1)
-            start_noise = 0.06 if exists(resume_from) else 0.20
-            collect(collect_steps, noise = start_noise + (0.04 - start_noise) * frac)
-            wm_loss = wm_trainer.fit(buffer, wm_updates, **wm_fit_kwargs)
-
-            actor.train()
-            cur_risk = risk_aversion * 0.5 * (1.0 + math.cos(math.pi * frac)) if risk_aversion != 0.0 else 0.0
-
-            for _ in range(policy_updates):
-                sb = buffer.sample(batch_size, horizon = seed_horizon, filter_fields = real_only, window_filter_mode = 'all', mixture = recent_mix, to_named_tuple = ('state', 'action'), device = dev)
-                s0 = sb.state[:, -1]
-                rollout = supermimic(s0, past_obs = sb.state[:, :-1, :DIM_PROPRIO], past_actions = sb.action[:, -(action_window + 1):-1], num_rollout_timesteps = imag_horizon)
-
-                with torch.no_grad(), frozen(supermimic.target_critic, eval = True):
-                    v0 = supermimic.target_critic(s0)
-
-                actor_loss = supermimic.actor_loss(rollout.rewards, pred_terminal = rollout.terminals, final_state = rollout.states[:, -1], baseline_value = v0, risk_aversion = cur_risk)
-                actor_opt.zero_grad(); actor_loss.backward(); clip_grad_norm_(actor.parameters(), 1.0); clip_grad_value_(actor.parameters(), 0.1); actor_opt.step(); actor_sched.step(); ema_actor.update()
-
-                for c_i in range(critic_updates):
-                    if c_i % 2 == 0:
-                        c_loss = supermimic.critic_loss(rollout.states, rollout.rewards, pred_terminal = rollout.terminals, lam = 0.95)
-                    else:
-                        rb = buffer.sample(batch_size, horizon = 24, max_age = 30_000, fallback_on_empty = True, to_named_tuple = ('state', 'action', 'next_state', 'terminal'), device = dev)
-                        with torch.no_grad():
-                            r_rews = reward_fn(rb.next_state, actions = rb.action)
-                        c_loss = supermimic.critic_loss(torch.cat((rb.state, rb.next_state[:, -1:]), dim = 1), r_rews, pred_terminal = rb.terminal, lam = 0.95)
-                    critic_opt.zero_grad(); c_loss.backward(); clip_grad_norm_(critic.parameters(), 1.0); critic_opt.step(); supermimic.update_ema()
-
-            if it % eval_every == 0 or it == num_iterations:
-                log_eval(it)
-
-        if ckpt_path.exists():
-            load_ckpt(ckpt_path)
-
-        sm_final = evaluate_microduck(mj_model, actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn, render_path = (out_path / 'microduck_supermimic.mp4') if save_video else None)
-        save_ckpt(ckpt_path, actor, extra = dict(final = sm_final))
-        print(f'[SuperMimic FINAL] ret={sm_final["ev_return"]:.1f} | x={sm_final["ev_x"]:+.2f}m | v={sm_final["ev_speed"]:.3f} | clr={sm_final["ev_clear_mm"]:.1f}mm | surv={sm_final["ev_survival"]*100:.0f}% | t={time.perf_counter()-t0:.1f}s', flush = True)
-    else:
-        sm_final = evaluate_microduck(mj_model, actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
-        if not history:
-            history.append(dict(phase = 'supermimic', iteration = 0, env_steps = total_steps, elapsed_s = round(time.perf_counter() - t0, 1), wm_loss = 0.0, **sm_final))
-
-    # phase 2: on-policy policy optimization continuation (x-ppo, HPO by default)
-
-    po_final = None
+    po = None
     po_ckpt_path = out_path / f'supermimic_microduck_{policy_opt_method}.pt'
     method_tag = policy_opt_method.upper()
+    seed_horizon = max(obs_window, action_window + 1)
+    sm_final = po_final = None
+    best_overall_return = -float('inf')
+    best_sm_score = -float('inf')
+    global_iter = 0
+    wm_loss = 0.0
+    buffer_warmed = False
 
-    if hpo_iterations > 0:
-        if hpo_wm_updates > 0 and not exists(wm_trainer):
-            wm_trainer = WorldModelTrainer(world_model, lr = 5e-5, weight_decay = wm_weight_decay)
+    def ensure_po():
+        nonlocal po
+        if not exists(po):
+            po = supermimic.policy_optimizer(
+                method = policy_opt_method,
+                lr = hpo_lr,
+                lr_end = hpo_lr * 0.1,
+                total_steps = max(1, hpo_iterations),
+                critic_lr = 3e-4,
+                init_action_std = hpo_init_std,
+                min_action_std = 0.015,
+                max_action_std = 0.30,
+                action_clip = (-1., 1.),
+                per_action_dim = True,
+                entropy_weight = 1e-4,
+                epochs = 5,
+                minibatch_size = 256,
+                world_model_trainer = wm_trainer if hpo_wm_updates > 0 else None,
+                world_model_horizon = wm_horizon,
+                world_model_updates = hpo_wm_updates,
+                world_model_batch_size = batch_size,
+                world_model_replay_fn = sample_wm_replay if hpo_wm_replay_ratio > 0. else None,
+                world_model_replay_ratio = hpo_wm_replay_ratio,
+                on_rollout = store_po_rollout if (alternating or hpo_wm_replay_ratio > 0.) else None,
+                sync_ema_critic = True,
+            )
+        return po
 
-        po = supermimic.policy_optimizer(
-            method = policy_opt_method,
-            lr = hpo_lr,
-            lr_end = hpo_lr * 0.1,
-            total_steps = hpo_iterations,
-            critic_lr = 3e-4,
-            init_action_std = hpo_init_std,
-            min_action_std = 0.015,
-            max_action_std = 0.30,
-            action_clip = (-1., 1.),
-            per_action_dim = True,
-            entropy_weight = 1e-4,
-            epochs = 5,
-            minibatch_size = 256,
-            world_model_trainer = wm_trainer if hpo_wm_updates > 0 else None,
-            world_model_horizon = wm_horizon,
-            world_model_updates = hpo_wm_updates,
-            world_model_batch_size = batch_size,
-        )
+    for cycle in range(1, num_cycles + 1):
+        is_first_cycle = (cycle == 1)
+        sm_iters = num_iterations if is_first_cycle else sm_continue_iterations
+        is_continuation = not is_first_cycle
 
-        train_envs.reset_all()
-        warmup_iters = hpo_critic_warmup if critic_loaded else max(hpo_critic_warmup, 12)
-        best_po_return = sm_final['ev_return']
-        save_ckpt(po_ckpt_path, actor, extra = dict(final = sm_final))
-        history.append(dict(phase = policy_opt_method, iteration = num_iterations, po_iteration = 0, env_steps = total_steps, elapsed_s = round(time.perf_counter() - t0, 1), **sm_final))
+        # ---- Phase A: SuperMimic (World Model + Differentiable BPTT + Co-trained Critic) ----
 
-        def get_state():
-            return train_envs.states
+        if sm_iters > 0:
+            if not buffer_warmed:
+                collect_sm(warmup_steps, random = not exists(resume_from), noise = 0.06 if exists(resume_from) else 0.18)
+                if not exists(resume_from):
+                    supermimic.obs_normalizer.update(buffer.sample(min(2048, total_steps), filter_fields = real_only, fields = ('state',), device = dev)['state'][:, :DIM_PROPRIO])
+                wm_loss = wm_trainer.fit(buffer, warmup_wm_updates, **wm_fit_kwargs)
+                buffer_warmed = True
 
-        def step_env(actions: Tensor):
-            nonlocal total_steps
-            next_s, next_c, term, trunc = train_envs.step(actions.cpu().numpy(), auto_reset = True)
-            total_steps += num_envs
-            return next_s, None, term, trunc, dict(contacts = next_c)
+            if is_continuation:
+                supermimic.obs_normalizer.freeze()
+                supermimic.sync_ema_critic()
+                ema_actor.ema_model.load_state_dict(actor.state_dict())
+                train_envs.reset_all()
+                deploy.reset(torch.ones(num_envs, dtype = torch.bool, device = dev))
+                cur_actor_lr = sm_continue_lr * (0.85 ** max(0, cycle - 2))
+                cur_wm_updates = sm_continue_wm_updates
+                cur_kl_weight = sm_kl_weight
+                lr_warmup_steps = min(8, sm_iters * policy_updates)
+                ensure_po()
+            else:
+                cur_actor_lr = actor_lr
+                cur_wm_updates = wm_updates
+                cur_kl_weight = 0.0
+                lr_warmup_steps = 0
 
-        po.warmup_critic(get_state, step_env, hpo_rollout_steps, num_rollouts = warmup_iters, verbose = True)
-        print(f'[{method_tag}] starting {hpo_iterations} iterations ({hpo_iterations * num_envs * hpo_rollout_steps} env steps, std={hpo_init_std:.3f}, lr={hpo_lr:.1e}, wm_updates={hpo_wm_updates})', flush = True)
+            actor_opt = AdamW(actor.parameters(), lr = cur_actor_lr, betas = (0.9, 0.95), weight_decay = 1e-5)
+            actor_sched = CosineAnnealingLR(
+                actor_opt,
+                T_max = max(1, sm_iters * policy_updates - lr_warmup_steps),
+                eta_min = cur_actor_lr * (0.25 if is_continuation else 0.1),
+            )
 
-        for po_it in range(1, hpo_iterations + 1):
-            stats = po.step(get_state, step_env, hpo_rollout_steps)
-
-            if po_it % hpo_eval_every == 0 or po_it == hpo_iterations:
-                ev = evaluate_microduck(mj_model, actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
+            def log_sm_eval(it: int):
+                nonlocal best_sm_score, best_overall_return
+                ev = evaluate_microduck(mj_model, ema_actor.ema_model, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
                 elapsed = time.perf_counter() - t0
-                history.append(dict(
-                    phase = policy_opt_method, iteration = num_iterations + po_it, po_iteration = po_it,
-                    env_steps = total_steps, elapsed_s = round(elapsed, 1),
-                    action_std = round(stats.action_std, 4), max_abs_log_ratio = round(stats.max_abs_log_ratio, 4),
-                    critic_ev = round(stats.critic_ev, 4), actor_loss = round(stats.actor_loss, 5),
-                    critic_loss = round(stats.critic_loss, 5), wm_loss = round(stats.wm_loss, 5),
-                    **ev
-                ))
-                wm_str = f'wm {stats.wm_loss:.4f} | ' if hpo_wm_updates > 0 else ''
-                print(
-                    f'[{method_tag}] it {po_it:3d} | steps {total_steps:6d} | {wm_str}std {stats.action_std:.3f} | '
-                    f'R² {stats.critic_ev:.2f} | max|lr| {stats.max_abs_log_ratio:.2f} | {format_gait(ev)} | {elapsed:5.1f}s',
-                    flush = True,
-                )
-                if ev['ev_return'] > best_po_return:
-                    best_po_return = ev['ev_return']
-                    save_ckpt(po_ckpt_path, actor, extra = dict(action_log_std = po.action_log_std.detach().cpu()))
+                history.append(dict(phase = 'supermimic', cycle = cycle, iteration = global_iter, env_steps = total_steps, elapsed_s = round(elapsed, 1), wm_loss = round(wm_loss, 5), **ev))
+                print(f'[SuperMimic c{cycle}] it {it:3d} | steps {total_steps:6d} | wm {wm_loss:.4f} | {format_gait(ev)} | {elapsed:5.1f}s', flush = True)
+                score = gait_score(ev)
+                if is_first_cycle and score > best_sm_score:
+                    best_sm_score = score
+                    save_ckpt(ckpt_path, ema_actor.ema_model)
+                if (hpo_iterations > 0 or alternating) and ev['ev_return'] > best_overall_return:
+                    best_overall_return = ev['ev_return']
+                    save_ckpt(po_ckpt_path, ema_actor.ema_model)
 
-        if po_ckpt_path.exists():
-            actor.load_state_dict(torch.load(po_ckpt_path, map_location = dev, weights_only = False)['actor'])
+            if is_first_cycle:
+                log_sm_eval(0)
 
+            sm_step_num = 0
+            for it in range(1, sm_iters + 1):
+                global_iter += 1
+                frac = (it - 1) / max(1, sm_iters - 1)
+                if is_continuation:
+                    collect_sm(collect_steps, noise = 0.05, pad_terminals = False)
+                else:
+                    start_noise = 0.06 if exists(resume_from) else 0.20
+                    collect_sm(collect_steps, noise = start_noise + (0.04 - start_noise) * frac, pad_terminals = True)
+
+                wm_loss = wm_trainer.fit(buffer, cur_wm_updates, **wm_fit_kwargs)
+
+                actor.train()
+                critic.train()
+                cur_risk = (0.0 if is_continuation else risk_aversion * 0.5 * (1.0 + math.cos(math.pi * frac))) if risk_aversion != 0.0 else 0.0
+
+                for _ in range(policy_updates):
+                    sm_step_num += 1
+                    if lr_warmup_steps > 0 and sm_step_num <= lr_warmup_steps:
+                        for pg in actor_opt.param_groups:
+                            pg['lr'] = cur_actor_lr * (sm_step_num / lr_warmup_steps)
+
+                    if is_continuation:
+                        sb = buffer.sample(batch_size, horizon = seed_horizon, filter_fields = real_only, window_filter_mode = 'all', max_age = 12_000, fallback_on_empty = True, to_named_tuple = ('state', 'action'), device = dev)
+                    else:
+                        sb = buffer.sample(batch_size, horizon = seed_horizon, filter_fields = real_only, window_filter_mode = 'all', mixture = recent_mix, to_named_tuple = ('state', 'action'), device = dev)
+
+                    s0 = sb.state[:, -1]
+                    past_obs = sb.state[:, :-1, :DIM_PROPRIO]
+                    past_act = sb.action[:, -(action_window + 1):-1]
+                    rollout = supermimic(
+                        s0,
+                        past_obs = past_obs,
+                        past_actions = past_act,
+                        num_rollout_timesteps = imag_horizon,
+                        update_normalizer = False if is_continuation else None,
+                    )
+
+                    with torch.no_grad(), frozen(supermimic.target_critic, eval = True):
+                        v0 = supermimic.target_critic(s0)
+
+                    actor_loss = supermimic.actor_loss(
+                        rollout.rewards,
+                        pred_terminal = rollout.terminals,
+                        final_state = rollout.states[:, -1],
+                        baseline_value = v0,
+                        risk_aversion = cur_risk,
+                    )
+
+                    if cur_kl_weight > 0.0:
+                        actor_loss = actor_loss + cur_kl_weight * po.policy_kl_loss(ema_actor.ema_model, s0, past_obs = past_obs, past_actions = past_act)
+
+                    actor_opt.zero_grad(); actor_loss.backward(); clip_grad_norm_(actor.parameters(), 1.0); clip_grad_value_(actor.parameters(), 0.1); actor_opt.step()
+                    if sm_step_num > lr_warmup_steps:
+                        actor_sched.step()
+                    ema_actor.update()
+
+                    for c_i in range(critic_updates):
+                        if not is_continuation and c_i % 2 == 0:
+                            c_loss = supermimic.critic_loss(rollout.states, rollout.rewards, pred_terminal = rollout.terminals, lam = 0.95)
+                        else:
+                            rb = buffer.sample(batch_size, horizon = 24, max_age = 6_000 if is_continuation else 30_000, fallback_on_empty = True, to_named_tuple = ('state', 'action', 'next_state', 'terminal'), device = dev)
+                            with torch.no_grad():
+                                r_rews = reward_fn(rb.next_state, actions = rb.action)
+                            c_loss = supermimic.critic_loss(torch.cat((rb.state, rb.next_state[:, -1:]), dim = 1), r_rews, pred_terminal = rb.terminal, lam = 0.95)
+                        critic_opt.zero_grad(); c_loss.backward(); clip_grad_norm_(critic.parameters(), 1.0); critic_opt.step(); supermimic.update_ema()
+
+                if it % eval_every == 0 or it == sm_iters:
+                    log_sm_eval(it)
+
+            # sync online actor & target critic cleanly before switching to policy opt
+            if is_first_cycle and not alternating and ckpt_path.exists():
+                load_ckpt(ckpt_path)
+            else:
+                actor.load_state_dict(ema_actor.ema_model.state_dict())
+            if alternating:
+                supermimic.obs_normalizer.freeze()
+                supermimic.sync_ema_critic()
+
+            sm_ev = evaluate_microduck(mj_model, actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn, render_path = (out_path / 'microduck_supermimic.mp4') if (is_first_cycle and save_video) else None)
+            if is_first_cycle:
+                sm_final = sm_ev
+                save_ckpt(ckpt_path, actor, extra = dict(final = sm_final))
+            print(f'[SuperMimic c{cycle} END] ret={sm_ev["ev_return"]:.1f} | x={sm_ev["ev_x"]:+.2f}m | v={sm_ev["ev_speed"]:.3f} | clr={sm_ev["ev_clear_mm"]:.1f}mm | surv={sm_ev["ev_survival"]*100:.0f}% | t={time.perf_counter()-t0:.1f}s', flush = True)
+        elif is_first_cycle:
+            sm_ev = sm_final = evaluate_microduck(mj_model, actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
+            if not history:
+                history.append(dict(phase = 'supermimic', cycle = cycle, iteration = 0, env_steps = total_steps, elapsed_s = round(time.perf_counter() - t0, 1), wm_loss = 0.0, **sm_final))
+        else:
+            sm_ev = None
+
+        # ---- Phase B: On-Policy Policy Optimization (x-ppo + Co-trained World Model & Critic) ----
+
+        if hpo_iterations > 0:
+            ensure_po()
+            cycle_po_lr = hpo_lr * (0.8 ** (cycle - 1)) if num_cycles > 1 else hpo_lr
+            po.enter_phase(
+                lr = cycle_po_lr,
+                lr_end = cycle_po_lr * (0.2 if num_cycles > 1 else 0.1),
+                total_steps = hpo_iterations,
+                action_std = hpo_init_std,
+                reset_actor_optimizer = True,
+                reset_critic_optimizer = False,
+            )
+
+            train_envs.reset_all()
+            warmup_iters = hpo_critic_warmup if (critic_loaded or not is_first_cycle or num_iterations > 0) else max(hpo_critic_warmup, 12)
+            if exists(sm_ev) and sm_ev['ev_return'] > best_overall_return:
+                best_overall_return = sm_ev['ev_return']
+                save_ckpt(po_ckpt_path, actor, extra = dict(action_log_std = po.action_log_std.detach().cpu(), final = sm_ev))
+
+            po.warmup_critic(
+                get_state, step_env, hpo_rollout_steps,
+                num_rollouts = warmup_iters,
+                min_rollouts = 1,
+                target_ev = hpo_critic_target_ev,
+                verbose = True,
+            )
+            print(f'[{method_tag} c{cycle}] starting {hpo_iterations} iterations ({hpo_iterations * num_envs * hpo_rollout_steps} env steps, std={hpo_init_std:.3f}, lr={cycle_po_lr:.1e}, wm_updates={hpo_wm_updates}, replay_ratio={hpo_wm_replay_ratio:.2f})', flush = True)
+
+            for po_it in range(1, hpo_iterations + 1):
+                global_iter += 1
+                stats = po.step(get_state, step_env, hpo_rollout_steps)
+                if stats.wm_loss > 0.:
+                    wm_loss = stats.wm_loss
+
+                if po_it % hpo_eval_every == 0 or po_it == hpo_iterations:
+                    ev = evaluate_microduck(mj_model, actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
+                    elapsed = time.perf_counter() - t0
+                    history.append(dict(
+                        phase = policy_opt_method, cycle = cycle, iteration = global_iter, po_iteration = po_it,
+                        env_steps = total_steps, elapsed_s = round(elapsed, 1),
+                        action_std = round(stats.action_std, 4), max_abs_log_ratio = round(stats.max_abs_log_ratio, 4),
+                        critic_ev = round(stats.critic_ev, 4), actor_loss = round(stats.actor_loss, 5),
+                        critic_loss = round(stats.critic_loss, 5), wm_loss = round(stats.wm_loss, 5),
+                        **ev
+                    ))
+                    wm_str = f'wm {stats.wm_loss:.4f} | ' if hpo_wm_updates > 0 else ''
+                    print(
+                        f'[{method_tag} c{cycle}] it {po_it:3d} | steps {total_steps:6d} | {wm_str}std {stats.action_std:.3f} | '
+                        f'R² {stats.critic_ev:.2f} | max|lr| {stats.max_abs_log_ratio:.2f} | {format_gait(ev)} | {elapsed:5.1f}s',
+                        flush = True,
+                    )
+                    if ev['ev_return'] > best_overall_return:
+                        best_overall_return = ev['ev_return']
+                        save_ckpt(po_ckpt_path, actor, extra = dict(action_log_std = po.action_log_std.detach().cpu()))
+
+            po.sync_target_critic()
+            ema_actor.ema_model.load_state_dict(actor.state_dict())
+            buffer_warmed = True
+
+            po_final = evaluate_microduck(mj_model, actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
+            print(f'[{method_tag} c{cycle} END] ret={po_final["ev_return"]:.1f} | x={po_final["ev_x"]:+.2f}m | v={po_final["ev_speed"]:.3f} | clr={po_final["ev_clear_mm"]:.1f}mm | surv={po_final["ev_survival"]*100:.0f}% | t={time.perf_counter()-t0:.1f}s', flush = True)
+
+    if exists(po) and po_ckpt_path.exists():
+        load_ckpt(po_ckpt_path)
         po_final = evaluate_microduck(mj_model, actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn, render_path = (out_path / f'microduck_{policy_opt_method}.mp4') if save_video else None)
         save_ckpt(po_ckpt_path, actor, extra = dict(action_log_std = po.action_log_std.detach().cpu(), final = po_final, supermimic_final = sm_final))
-        print(f'[{method_tag} FINAL] ret={po_final["ev_return"]:.1f} | x={po_final["ev_x"]:+.2f}m | v={po_final["ev_speed"]:.3f} | clr={po_final["ev_clear_mm"]:.1f}mm | surv={po_final["ev_survival"]*100:.0f}% | t={time.perf_counter()-t0:.1f}s', flush = True)
 
     final = po_final if exists(po_final) else sm_final
     save_convergence_plot(history, out_path / 'convergence.png', method_label = method_tag)

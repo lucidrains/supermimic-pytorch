@@ -26,6 +26,7 @@ from torch_einops_utils import (
     safe_cat,
     slice_left_at_dim,
     slice_right_at_dim,
+    temp_eval,
     tree_flatten_with_inverse,
     tree_map_detach,
     tree_map_tensor,
@@ -785,15 +786,18 @@ class Critic(Module):
         dim_hiddens = (256, 128),
         activation = GELU(),
         normed_mlp = False,
-        state_normalizer: WelfordNormalizer | bool | None = None
+        state_normalizer: WelfordNormalizer | bool | None = None,
+        state_noise_scale: float = 0.
     ):
         super().__init__()
+        assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
 
         mlp_klass = MLP if not normed_mlp else NormedMLP
 
         self.dim_in = dim_state + dim_goal + dim_sim_context
         self.net = mlp_klass(self.dim_in, *dim_hiddens, 1, activation = activation)
         self.state_normalizer = resolve_normalizer(state_normalizer, data_shape = dim_state)
+        self.state_noise_scale = float(state_noise_scale)
 
         last_layer = self.net.layers[-1]
         last_linear = last_layer[0] if normed_mlp else last_layer
@@ -806,7 +810,8 @@ class Critic(Module):
         values,                 # (b n + 1)
         pred_terminal = None,   # (b n)
         discount_factor = 0.99,
-        lam = 0.95
+        lam = 0.95,
+        truncated = None        # (b n)
     ):
         # eq 3
 
@@ -814,13 +819,19 @@ class Critic(Module):
 
         assert_shape(values, 'b n -> n', n = num_steps + 1)
 
+        survival = 1.
         if exists(pred_terminal):
             assert_shape(pred_terminal, 'b n', n = num_steps)
             survival = 1. - pred_terminal
-            gates = discount_factor * survival * lam
-        else:
-            survival = 1.
-            gates = torch.full_like(rewards, discount_factor * lam)
+
+        trace = survival
+        if exists(truncated):
+            assert_shape(truncated, 'b n', n = num_steps)
+            trace = trace * (1. - truncated.to(rewards.dtype))
+
+        gates = discount_factor * lam * trace
+        if not is_tensor(gates):
+            gates = torch.full_like(rewards, gates)
 
         values, next_values = values[..., :-1], values[..., 1:]
         deltas = rewards + discount_factor * survival * next_values - values
@@ -836,12 +847,16 @@ class Critic(Module):
         returns = None,                     # (b n) -> loss
         mask = None,                        # (b n)
         *,
-        update_normalizer: bool | None = None
+        update_normalizer: bool | None = None,
+        state_noise_scale: float | None = None
     ):
         if exists(self.state_normalizer):
             state = self.state_normalizer(state, update = default(update_normalizer, self.training and exists(returns)))
 
         state = flatten_state(state)
+
+        if self.training:
+            state = add_state_noise(state, default(state_noise_scale, self.state_noise_scale))
 
         num_steps = size(state, 'b t d -> t') if state.ndim == 3 else None
 
@@ -2393,6 +2408,12 @@ class SuperMimic(Module):
             self.ema_critic.update()
         return self
 
+    @torch.no_grad()
+    def sync_ema_critic(self):
+        if exists(self.ema_critic):
+            self.ema_critic.copy_params_from_model_to_ema()
+        return self
+
     def critic_value(
         self,
         states: State,
@@ -2425,14 +2446,15 @@ class SuperMimic(Module):
         cond_in = None,
         past_act_in = None,
         *,
+        actor: Module | None = None,
         wm_embed = None,
         explorative_latent = None,
         hidden = None,
         reset = None,
         mask = None
     ):
-        actor = self.actor
-        actor_has_gru = self.actor_has_gru
+        actor = default(actor, self.actor)
+        actor_has_gru = isinstance(actor, BaseActor) and actor.has_gru
         actor_has_wm_embed = isinstance(actor, BaseActor) and actor.has_wm_embed
 
         if actor_has_gru and exists(reset) and exists(hidden):
@@ -2476,7 +2498,8 @@ class SuperMimic(Module):
         lam = 0.95,
         discount_factor = None,
         weight_by_survival: bool | None = None,
-        mask = None             # (b t)
+        mask = None,            # (b t)
+        truncated = None        # (b t)
     ):
         assert exists(self.critic), '`critic` was not passed to `SuperMimic`'
 
@@ -2489,8 +2512,9 @@ class SuperMimic(Module):
         states = tree_map_detach(states) if self.structured_critic else flatten_state(states).detach()
         rewards = rewards.detach()
         pred_terminal = pred_terminal.detach() if exists(pred_terminal) else None
+        truncated = truncated.detach() if exists(truncated) else None
 
-        goals, sim_context, mask = align_batch((goals, sim_context, mask), size(rewards, '[b] t'))
+        goals, sim_context, mask, truncated = align_batch((goals, sim_context, mask, truncated), size(rewards, '[b] t'))
 
         if exists(goals):
             goals = flatten_state(goals)
@@ -2498,9 +2522,9 @@ class SuperMimic(Module):
             if goals.ndim == 3 and size(goals, 'b [t] d') > num_states:
                 goals = goals[:, :num_states]
 
-        with torch.no_grad():
+        with torch.no_grad(), temp_eval(self.target_critic):
             values = self.target_critic(states, goals, sim_context)
-            returns = Critic.calc_returns(rewards, values, pred_terminal, discount_factor = discount_factor, lam = lam)
+            returns = Critic.calc_returns(rewards, values, pred_terminal, discount_factor = discount_factor, lam = lam, truncated = truncated)
 
         if weight_by_survival and exists(pred_terminal):
             survival_weights = exclusive_cumprod(1. - pred_terminal, dim = -1)
