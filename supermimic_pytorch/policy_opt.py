@@ -107,7 +107,7 @@ def unpack_history_cache(cache):
 def optimizer_params(opt: Optimizer) -> list[Tensor]:
     return [p for group in opt.param_groups for p in group['params']]
 
-def make_adamw(params, lr: float, weight_decay: float) -> AdamW:
+def make_adamw(params, lr: float, weight_decay: float, betas: tuple[float, float] = (0.9, 0.999)) -> AdamW:
     wd_params, no_wd_params = separate_weight_decayable_params(params)
 
     param_groups = [
@@ -116,7 +116,7 @@ def make_adamw(params, lr: float, weight_decay: float) -> AdamW:
         if group
     ]
 
-    return AdamW(param_groups, lr = lr)
+    return AdamW(param_groups, lr = lr, betas = betas)
 
 def iter_minibatches(num_samples: int, batch_size: int, epochs: int, device):
     for _ in range(epochs):
@@ -292,6 +292,7 @@ class PolicyOptimizer(Module):
         bptt_batch_size: int | None = None,
         bptt_lr: float | None = None,
         bptt_lr_end: float | None = None,
+        bptt_betas: tuple[float, float] = (0.9, 0.95),
         bptt_kl_weight: float = 0.25,
         bptt_pcgrad: bool = True,
         bptt_grad_clip_norm: float | None = 1.,
@@ -381,10 +382,11 @@ class PolicyOptimizer(Module):
         self._init_scheduler(scheduler = scheduler, total_steps = total_steps, lr_end = lr_end)
 
         bptt_lr_init = default(bptt_lr, lr)
+        self.bptt_betas = bptt_betas
         self.bptt_optimizer = (
             bptt_optimizer
             if exists(bptt_optimizer) else
-            (make_adamw(self.bptt_parameters(), bptt_lr_init, weight_decay) if self.bptt_updates > 0 else None)
+            (make_adamw(self.bptt_parameters(), bptt_lr_init, weight_decay, betas = bptt_betas) if self.bptt_updates > 0 else None)
         )
         self._init_bptt_scheduler(total_steps = total_steps, lr_end = default(bptt_lr_end, lr_end))
 
@@ -1250,7 +1252,7 @@ class PolicyOptimizer(Module):
         bptt_params = self.bptt_parameters()
 
         if not exists(self.bptt_optimizer):
-            self.bptt_optimizer = make_adamw(bptt_params, self.lr, 1e-5)
+            self.bptt_optimizer = make_adamw(bptt_params, self.lr, 1e-5, betas = self.bptt_betas)
 
         if self.bptt_kl_weight > 0.:
             if not exists(self._bptt_ref_actor):

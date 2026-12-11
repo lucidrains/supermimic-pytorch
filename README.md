@@ -132,7 +132,7 @@ $ uv run train_microduck.py
 
 ### Wonik Allegro
 
-[Wonik Allegro](https://github.com/google-deepmind/mujoco_menagerie/tree/main/wonik_allegro) full 6-DoF SE(3) in-hand cube rotation from scratch - co-trains PPO with PCGrad-projected world-model BPTT (`bptt_updates = 6`, `bptt_pcgrad = True`), ~3x faster than pure PPO (`+3.49` peak mean revs vs `+1.20`), though 3D in-hand survival takes a hit (`~87%` vs `100%` for pure PPO)
+[Wonik Allegro](https://github.com/google-deepmind/mujoco_menagerie/tree/main/wonik_allegro) full 6-DoF SE(3) in-hand cube rotation from scratch - co-trains PPO with PCGrad-projected world-model BPTT (`bptt_updates = 6`, `bptt_pcgrad = True`) through the initial jump, then switches to pure PPO polish; reaches `ret 152.7` / `+3.87` mean revs (peak `+4.02`) at `100%` survival vs `ret 60.7` / `+1.20` revs for pure PPO (`1.4M` env steps)
 
 ```bash
 $ uv run train_allegro_rotate.py

@@ -859,10 +859,11 @@ def train(
     cotrain_bptt_lr: float = 2.0e-4,
     cotrain_kl_weight: float = 0.25,
     cotrain_pcgrad: bool = True,
-    cotrain_bptt_stop_frac: float | None = 0.52,
+    cotrain_polish_return: float | None = 80.0,
+    cotrain_bptt_stop_frac: float | None = None,
     polish_method: str = 'ppo',
-    polish_lr: float = 8.0e-5,
-    polish_std: float = 0.18,
+    polish_lr: float = 4.0e-5,
+    polish_std: float = 0.22,
     # SuperMimic / alternating 80/20 baseline
     warmup_steps: int = 320,
     collect_steps: int = 64,
@@ -990,7 +991,7 @@ def train(
     if exists(resume_path):
         rckpt = torch.load(resume_path, map_location = dev, weights_only = False)
         actor.load_state_dict(rckpt['actor'])
-        ema_actor.ema_model.load_state_dict(rckpt.get('ema_actor', rckpt['actor']))
+        ema_actor.ema_model.load_state_dict(rckpt['actor'] if mode in ('ppo', 'cotrain') else rckpt.get('ema_actor', rckpt['actor']))
         if 'obs_normalizer' in rckpt:
             supermimic.obs_normalizer.load_state_dict(rckpt['obs_normalizer'])
         if 'world_model' in rckpt and mode != 'ppo':
@@ -1056,7 +1057,7 @@ def train(
         torch.save(payload_ckpt, path)
 
     if resumed and not ckpt_path.exists():
-        save_ckpt(ema_actor.ema_model if mode != 'ppo' else actor, ckpt_path)
+        save_ckpt(actor if mode in ('ppo', 'cotrain') else ema_actor.ema_model, ckpt_path)
 
     def maybe_eval(phase: str, eval_actor: Module, *, cycle: int = 1, force: bool = False, extra_stats: dict = dict()):
         nonlocal next_eval_step, best_return, best_revs, last_live_video_step
@@ -1211,7 +1212,7 @@ def train(
             )
             bptt_lr_end = cotrain_bptt_lr * 0.20
             cotrain_kw = dict(
-                world_model_trainer = wm_trainer,
+                world_model_trainer = wm_trainer if resumed else None,
                 world_model_horizon = wm_horizon,
                 world_model_updates = cotrain_wm_updates,
                 world_model_batch_size = batch_size,
@@ -1258,7 +1259,9 @@ def train(
         polishing = False
         polish_step_trigger = int(cotrain_bptt_stop_frac * total_env_steps) if (is_cotrain and exists(cotrain_bptt_stop_frac) and 0.0 < cotrain_bptt_stop_frac < 1.0) else None
         for it in range(1, num_iters + 1):
-            if is_cotrain and not polishing and exists(polish_step_trigger) and total_steps >= polish_step_trigger:
+            hit_spike = exists(cotrain_polish_return) and best_return >= cotrain_polish_return
+            hit_step = exists(polish_step_trigger) and total_steps >= polish_step_trigger
+            if is_cotrain and not polishing and (hit_spike or hit_step):
                 polishing = True
                 if ckpt_path.exists():
                     best_ck = torch.load(ckpt_path, map_location = dev, weights_only = False)
@@ -1312,6 +1315,7 @@ def train(
                     fields = ('state', 'action', 'next_state', 'contacts', 'terminal'),
                     sample_kwargs = dict(mixture = recent_mix, fallback_on_empty = True),
                 )
+                po.world_model_trainer = wm_trainer
                 print(f'[cotrain s{seed} | WM ({num_wm_members}x{wm_width}x{wm_depth}) warmup] steps={total_steps} | loss={wm_loss:.4f} | t={time.perf_counter()-t0:.1f}s', flush = True)
 
             stats = po.update(rollout)
