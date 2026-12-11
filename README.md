@@ -130,6 +130,18 @@ $ uv run train_microduck.py
 
 <img src="./assets/microduck/microduck_convergence.png" width="700px"></img>
 
+### Wonik Allegro
+
+[Wonik Allegro](https://github.com/google-deepmind/mujoco_menagerie/tree/main/wonik_allegro) full 6-DoF SE(3) in-hand cube rotation from scratch - co-trains PPO with PCGrad-projected world-model BPTT (`bptt_updates = 6`, `bptt_pcgrad = True`), ~3x faster than pure PPO (`+3.49` peak mean revs vs `+1.20`), though 3D in-hand survival takes a hit (`~87%` vs `100%` for pure PPO)
+
+```bash
+$ uv run train_allegro_rotate.py
+```
+
+<a href="./assets/allegro/allegro_ppo_vs_cotrain.mp4"><img src="./assets/allegro/allegro_ppo_vs_cotrain.webp" width="700px"></img></a>
+
+<img src="./assets/allegro/allegro_convergence.png" width="700px"></img>
+
 ## Citations
 
 ```bibtex
@@ -393,5 +405,20 @@ $ uv run train_microduck.py
     archivePrefix = {arXiv},
     primaryClass = {cs.CV},
     url       = {https://arxiv.org/abs/2409.12259},
+}
+```
+
+```bibtex
+@inproceedings{yu2020pcgrad,
+    title     = {Gradient Surgery for Multi-Task Learning},
+    author    = {Tianhe Yu and Saurabh Kumar and Abhishek Gupta and Sergey Levine and Karol Hausman and Chelsea Finn},
+    booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+    volume    = {33},
+    pages     = {5824--5836},
+    year      = {2020},
+    eprint    = {2001.06782},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url       = {https://arxiv.org/abs/2001.06782},
 }
 ```

@@ -174,6 +174,40 @@ class Actor(Module):
         params = self.params(state)
         return self.beta.rsample(params) if self.training else self.beta.mean(params)
 
+class GaussianActor(Module):
+    def __init__(
+        self,
+        dim_state: int,
+        dim_action: int,
+        bounds = (-1., 1.),
+        dim_hidden = 256,
+        depth = 3,
+        obs_window = 1,
+        action_window = 0,
+        pad_mode = 'learned',
+        per_slot_pad = True
+    ):
+        super().__init__()
+        self.dim_in = init_history(self, dim_state, dim_action, obs_window, action_window, pad_mode, per_slot_pad)
+        self.net = NormedMLP(self.dim_in, *([dim_hidden] * depth), dim_action, activation = SiLU())
+
+        last_linear = self.net.layers[-1][0]
+        init.orthogonal_(last_linear.weight, gain = 0.01)
+        init.zeros_(last_linear.bias)
+
+        lo, hi = as_tensor(bounds, dtype = torch.float32).unbind(dim = -1)
+        self.register_buffer('center', (lo + hi) * 0.5)
+        self.register_buffer('half_range', (hi - lo) * 0.5)
+
+    def act(self, state):
+        return self(state)
+
+    def act_to_history(self, actions):
+        return actions
+
+    def forward(self, state):
+        return self.center + self.half_range * self.net(pad_to_dim(state, self.dim_in)).tanh()
+
 class DiscreteActor(Module):
     def __init__(
         self,
@@ -230,7 +264,8 @@ def evaluate(
     device,
     num_episodes = 20,
     seed_base = 10_000,
-    record_dir: Path | None = None
+    record_dir: Path | None = None,
+    save_mp4 = False
 ):
     should_record = exists(record_dir)
 
@@ -274,6 +309,13 @@ def evaluate(
             gif_path = record_dir / f'episode_{ep_index + 1:02d}_return_{ep_return:+.0f}.gif'
             imageio.mimsave(gif_path, ep_frames[::2], fps = 25, loop = 0)
 
+        if save_mp4:
+            best_idx = int(np.argmax(scores))
+            mp4_path = record_dir / f'best_episode_return_{scores[best_idx]:+.0f}.mp4'
+            with imageio.get_writer(mp4_path, fps = 50, codec = 'libx264', macro_block_size = 1) as writer:
+                for frame in frames[best_idx]:
+                    writer.append_data(frame)
+
     return float(scores.mean()), float(scores.std())
 
 def save_returns_plot(
@@ -281,7 +323,8 @@ def save_returns_plot(
     eval_steps: list[int],
     eval_means: list[float],
     out_path: Path,
-    title: str = 'LunarLanderContinuous-v3 — SuperMimic'
+    title: str = 'LunarLanderContinuous-v3 — SuperMimic',
+    eval_label: str = 'Eval mean (EMA actor)'
 ):
     fig, ax = plt.subplots(figsize = (8.5, 4.5), dpi = 150)
 
@@ -291,7 +334,7 @@ def save_returns_plot(
         ax.plot(x_train, smoothed, color = '#64748b', alpha = 0.7, label = 'Train (50-ep mean)')
 
     if eval_steps:
-        ax.plot([step / 1e3 for step in eval_steps], eval_means, color = '#1d4ed8', marker = 'o', markersize = 4, linewidth = 2.2, label = 'Eval mean (EMA actor)')
+        ax.plot([step / 1e3 for step in eval_steps], eval_means, color = '#1d4ed8', marker = 'o', markersize = 4, linewidth = 2.2, label = eval_label)
 
     ax.axhline(200., color = '#16a34a', linestyle = '--', linewidth = 1.3, label = 'Solved (200+)')
     ax.set_xlabel('Environment Steps (×1,000)')
@@ -376,7 +419,17 @@ def main(
     rolling_window = 50,
     target_return: float | None = 250.,
     eval_every = 25,
-    num_record_episodes = 8
+    num_record_episodes = 8,
+    save_mp4 = False,
+    cotrain_ppo = False,
+    cotrain_method = 'ppo',
+    cotrain_num_iters = 150,
+    cotrain_rollout_steps = 128,
+    cotrain_bptt_updates = 4,
+    cotrain_bptt_horizon = 8,
+    cotrain_bptt_kl_weight = 1.0,
+    cotrain_bptt_pcgrad = True,
+    cotrain_bptt_stop_iter: int | None = None
 ):
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -393,7 +446,7 @@ def main(
     is_discrete = isinstance(envs[0].action_space, gym.spaces.Discrete)
     dim_state = int(envs[0].observation_space.shape[0])
 
-    default_dir = './results_lunar_latent' if use_latent_wm else ('./results_lunar_recirculate' if (use_gru or recirculate) else ('./results_lunar_discrete' if is_discrete else './results_lunar'))
+    default_dir = './results_lunar_cotrain' if cotrain_ppo else ('./results_lunar_latent' if use_latent_wm else ('./results_lunar_recirculate' if (use_gru or recirculate) else ('./results_lunar_discrete' if is_discrete else './results_lunar')))
     out_dir = default(out_dir, default_dir)
     out_path = Path(out_dir)
     out_path.mkdir(parents = True, exist_ok = True)
@@ -407,19 +460,23 @@ def main(
         per_slot_pad = per_slot_pad_embed
     )
 
-    active_latent_dim = dim_explorative_latent if num_explorative_rollouts > 1 else 0
+    active_latent_dim = 0 if cotrain_ppo else (dim_explorative_latent if num_explorative_rollouts > 1 else 0)
     wm_k = default(wm_num_explorative_rollouts, 2 if wm_dim_explorative_latent > 0 else 1)
     active_wm_latent_dim = wm_dim_explorative_latent if wm_k > 1 else 0
 
     if is_discrete:
         num_actions, dim_action = int(envs[0].action_space.n), None
-        actor = DiscreteActor(dim_state, num_actions, action_noise = discrete_action_noise, dim_explorative_latent = active_latent_dim, **history_kwargs).to(device)
+        actor = DiscreteActor(dim_state, num_actions, action_noise = 0. if cotrain_ppo else discrete_action_noise, dim_explorative_latent = active_latent_dim, **history_kwargs).to(device)
     else:
         num_actions, dim_action = None, int(envs[0].action_space.shape[0])
         action_low, action_high = envs[0].action_space.low, envs[0].action_space.high
-        actor = Actor(dim_state, dim_action, bounds = np.stack((action_low, action_high), axis = -1), dim_explorative_latent = active_latent_dim, **history_kwargs).to(device)
+        bounds = np.stack((action_low, action_high), axis = -1)
+        if cotrain_ppo:
+            actor = GaussianActor(dim_state, dim_action, bounds = bounds, **history_kwargs).to(device)
+        else:
+            actor = Actor(dim_state, dim_action, bounds = bounds, dim_explorative_latent = active_latent_dim, **history_kwargs).to(device)
 
-    ema_actor = EMA(actor, beta = ema_decay, include_online_model = False, update_after_step = 0, update_every = 1).to(device)
+    ema_actor = None if cotrain_ppo else EMA(actor, beta = ema_decay, include_online_model = False, update_after_step = 0, update_every = 1).to(device)
 
     wm_kwargs = dict(
         dim_action = dim_action,
@@ -482,7 +539,7 @@ def main(
         action_smoothness_weight = action_smoothness_weight,
         discount_factor = discount_factor,
         discrete_action_temperature = discrete_temperature,
-        num_explorative_rollouts = num_explorative_rollouts,
+        num_explorative_rollouts = 1 if cotrain_ppo else num_explorative_rollouts,
         dim_explorative_latent = active_latent_dim,
         explorative_latent_scale = explorative_latent_scale,
         wm_explorative_latent_scale = wm_imag_explorative_latent_scale,
@@ -490,7 +547,7 @@ def main(
         median_grad_clip_mult = median_grad_clip_mult
     ).to(device)
 
-    # optimizers
+    # world model trainer & replay buffer
 
     wm_trainer = WorldModelTrainer(
         world_model,
@@ -498,11 +555,6 @@ def main(
         weight_decay = wm_weight_decay,
         max_grad_norm = max_grad_norm
     )
-    actor_opt = AdamW(actor.parameters(), lr = actor_lr, weight_decay = weight_decay)
-    actor_scheduler = CosineAnnealingLR(actor_opt, T_max = num_iterations, eta_min = actor_lr * 0.2)
-    critic_opt = AdamW(critic.parameters(), lr = critic_lr, weight_decay = weight_decay)
-
-    # replay buffer
 
     buffer = StreamReplayBuffer(
         folder = out_path / 'replay' if memmap else None,
@@ -519,26 +571,201 @@ def main(
         )
     )
 
-    prefix_len = max(obs_window - 1, action_window)
-    wm_warmup_steps = default(wm_warmup_len, 4) if world_model.has_gru else 0
-    imag_prefix_len = max(prefix_len, wm_warmup_steps)
     absorbing_steps = wm_horizon - 1
-    real_only = dict(is_real = True)
-    real_starts = dict(is_real = True, is_first = True)
-    real_terminals = dict(is_real = True, terminal = lambda x: x > 0.5)
     recent_mixture = [(recent_frac, dict(max_age = recent_window)), (1. - recent_frac, dict())]
+    wm_fields = ('state', 'action', 'next_state', 'terminal', 'reward')
 
     running_returns = np.zeros(num_envs)
     train_returns, recent_returns = [], deque(maxlen = rolling_window)
     eval_steps, eval_means = [], []
     best_eval = -float('inf')
     total_env_steps = 0
+
+    def step_single_env(env_index: int, env, action, reward_scale_div: float = 1.):
+        nonlocal total_env_steps
+        next_state, reward, terminated, truncated, _ = env.step(action)
+        stored_reward = float(reward) / reward_scale_div
+
+        buffer.store_step(
+            env_index,
+            state = env_states[env_index],
+            action = action,
+            next_state = next_state,
+            reward = stored_reward,
+            terminal = float(terminated),
+            is_real = True,
+            is_first = env_is_first[env_index]
+        )
+        env_is_first[env_index] = False
+
+        if terminated:
+            for _ in range(absorbing_steps):
+                buffer.store_step(
+                    env_index,
+                    state = next_state,
+                    action = env.action_space.sample(),
+                    next_state = next_state,
+                    reward = 0.,
+                    terminal = 1.,
+                    is_real = False,
+                    is_first = False
+                )
+
+        total_env_steps += 1
+        running_returns[env_index] += float(reward)
+
+        if terminated or truncated:
+            buffer.end_episode(env_index)
+            ep_ret = float(running_returns[env_index])
+            train_returns.append(ep_ret)
+            recent_returns.append(ep_ret)
+            running_returns[env_index] = 0.
+            env_states[env_index], _ = env.reset()
+            env_is_first[env_index] = True
+        else:
+            env_states[env_index] = next_state
+
+        return next_state, stored_reward, terminated, truncated
+
+    def finish_and_record(eval_actor: Module, record_mp4: bool = False):
+        for env in envs:
+            env.close()
+
+        if num_record_episodes <= 0:
+            return
+
+        ckpt_path = out_path / 'actor.pt'
+        if ckpt_path.exists():
+            eval_actor.load_state_dict(torch.load(ckpt_path, map_location = device, weights_only = True))
+
+        trajectories_dir = out_path / 'trajectories'
+        final_mean, final_std = evaluate(
+            env_name, eval_actor, device,
+            num_episodes = num_record_episodes,
+            seed_base = 20_000,
+            record_dir = trajectories_dir,
+            save_mp4 = record_mp4
+        )
+        print(f'saved {num_record_episodes} trajectories to {trajectories_dir} (return {final_mean:.1f} ± {final_std:.1f})', flush = True)
+
+    # optional co-trained PPO + PCGrad(world-model BPTT) path
+
+    if cotrain_ppo:
+        reward_scale_val = 10.
+        cotrain_eval_every = 5
+
+        def get_state():
+            return as_tensor(np.asarray(env_states, dtype = np.float32), device = device)
+
+        def step_env(actions_t):
+            actions_np = actions_t.detach().cpu().numpy()
+            next_s_list = np.empty((num_envs, dim_state), dtype = np.float32)
+            rewards_np = np.empty(num_envs, dtype = np.float32)
+            terms_np = np.zeros(num_envs, dtype = bool)
+            truncs_np = np.zeros(num_envs, dtype = bool)
+
+            for env_index, env in enumerate(envs):
+                act = int(actions_np[env_index]) if is_discrete else actions_np[env_index]
+                next_s_list[env_index], rewards_np[env_index], terms_np[env_index], truncs_np[env_index] = step_single_env(env_index, env, act, reward_scale_val)
+
+            return next_s_list, rewards_np, terms_np, truncs_np
+
+        def sample_wm_replay(bs, horizon):
+            return buffer.sample(bs, horizon = horizon, mixture = recent_mixture, to_named_tuple = wm_fields, device = device)
+
+        policy_opt = supermimic.policy_optimizer(
+            method = cotrain_method,
+            lr = 3e-4,
+            lr_end = 5e-5,
+            total_steps = cotrain_num_iters,
+            critic_lr = 1e-3,
+            weight_decay = weight_decay,
+            epochs = 8,
+            minibatch_size = batch_size,
+            lam = 0.95,
+            entropy_weight = entropy_weight,
+            init_action_std = 0.5,
+            min_action_std = 0.08,
+            max_action_std = 0.7,
+            action_clip = None if is_discrete else (float(action_low.min()), float(action_high.max())),
+            max_grad_norm = max_grad_norm,
+            world_model_trainer = wm_trainer if cotrain_bptt_updates > 0 else None,
+            world_model_horizon = wm_horizon,
+            world_model_updates = 24,
+            world_model_batch_size = batch_size,
+            world_model_replay_fn = sample_wm_replay,
+            world_model_replay_ratio = 0.5,
+            bptt_updates = cotrain_bptt_updates,
+            bptt_horizon = cotrain_bptt_horizon,
+            bptt_batch_size = batch_size,
+            bptt_lr = 1e-4,
+            bptt_lr_end = 2e-5,
+            bptt_kl_weight = cotrain_bptt_kl_weight,
+            bptt_pcgrad = cotrain_bptt_pcgrad,
+            bptt_warmup_steps = 8,
+            bptt_stop_step = cotrain_bptt_stop_iter,
+            sync_ema_critic = use_ema_critic
+        )
+
+        eval_mean, eval_std = evaluate(env_name, actor, device)
+        eval_steps.append(0)
+        eval_means.append(eval_mean)
+        print(f'[cotrain] iter    0 | steps      0 | eval {eval_mean:6.1f} ± {eval_std:5.1f}', flush = True)
+
+        for iteration in range(1, cotrain_num_iters + 1):
+            stats = policy_opt.step(get_state, step_env, cotrain_rollout_steps)
+
+            if divisible_by(iteration, cotrain_eval_every) or iteration == cotrain_num_iters:
+                eval_mean, eval_std = evaluate(env_name, actor, device)
+                eval_steps.append(total_env_steps)
+                eval_means.append(eval_mean)
+
+                rolling_mean = sum(recent_returns) / len(recent_returns) if recent_returns else 0.
+                print(
+                    f'[cotrain] iter {iteration:4d} | steps {total_env_steps:6d} | train{rolling_window} {rolling_mean:6.1f} | eval {eval_mean:6.1f} ± {eval_std:5.1f} '
+                    f'| std {stats.action_std:.2f} R2 {stats.critic_ev:.2f} | wm {stats.wm_loss:.3f} | bptt {stats.bptt_loss:+.2f} cos {stats.bptt_cos:+.2f} proj {stats.bptt_proj_frac * 100:3.0f}%',
+                    flush = True
+                )
+
+                if eval_mean >= best_eval:
+                    best_eval = eval_mean
+                    torch.save(actor.state_dict(), out_path / 'actor.pt')
+                    torch.save(dict(world_model = world_model.state_dict(), reward_scale = reward_scale_val), out_path / 'world_model.pt')
+
+                pcgrad_tag = 'PCGrad' if cotrain_bptt_pcgrad else 'no-PCGrad'
+                save_returns_plot(
+                    train_returns,
+                    eval_steps,
+                    eval_means,
+                    out_path / 'returns.png',
+                    title = f'{env_name} — Co-Train {cotrain_method.upper()} + WM-BPTT ({pcgrad_tag}, H={cotrain_bptt_horizon})',
+                    eval_label = 'Eval mean (20 eps)'
+                )
+
+                if exists(target_return) and eval_mean >= target_return:
+                    print(f'reached eval return {eval_mean:.1f} >= {target_return:.1f} at iter {iteration} ({total_env_steps} steps), stopping early', flush = True)
+                    break
+
+        finish_and_record(actor, record_mp4 = True)
+        return
+
+    # optimizers
+
+    actor_opt = AdamW(actor.parameters(), lr = actor_lr, weight_decay = weight_decay)
+    actor_scheduler = CosineAnnealingLR(actor_opt, T_max = num_iterations, eta_min = actor_lr * 0.2)
+    critic_opt = AdamW(critic.parameters(), lr = critic_lr, weight_decay = weight_decay)
+
+    prefix_len = max(obs_window - 1, action_window)
+    wm_warmup_steps = default(wm_warmup_len, 4) if world_model.has_gru else 0
+    imag_prefix_len = max(prefix_len, wm_warmup_steps)
+    real_only = dict(is_real = True)
+    real_starts = dict(is_real = True, is_first = True)
+    real_terminals = dict(is_real = True, terminal = lambda x: x > 0.5)
     env_hist = RolloutHistory(actor, num_envs, device)
 
     # environment step helper
 
     def collect_env_steps(num_steps: int, random_actions = False):
-        nonlocal total_env_steps
         actor.train()
 
         for _ in range(num_steps):
@@ -558,54 +785,14 @@ def main(
             done_flags = np.zeros(num_envs, dtype = bool)
 
             for env_index, env in enumerate(envs):
-                next_state, reward, terminated, truncated, _ = env.step(actions[env_index])
-
-                buffer.store_step(
-                    env_index,
-                    state = env_states[env_index],
-                    action = actions[env_index],
-                    next_state = next_state,
-                    reward = float(reward),
-                    terminal = float(terminated),
-                    is_real = True,
-                    is_first = env_is_first[env_index]
-                )
-                env_is_first[env_index] = False
-
-                if terminated:
-                    for _ in range(absorbing_steps):
-                        buffer.store_step(
-                            env_index,
-                            state = next_state,
-                            action = env.action_space.sample(),
-                            next_state = next_state,
-                            reward = 0.,
-                            terminal = 1.,
-                            is_real = False,
-                            is_first = False
-                        )
-
-                total_env_steps += 1
-                running_returns[env_index] += reward
-
+                _, _, terminated, truncated = step_single_env(env_index, env, actions[env_index])
                 if terminated or truncated:
-                    buffer.end_episode(env_index)
-                    episode_return = float(running_returns[env_index])
-                    train_returns.append(episode_return)
-                    recent_returns.append(episode_return)
-                    running_returns[env_index] = 0.
-                    env_states[env_index], _ = env.reset()
-                    env_is_first[env_index] = True
                     done_flags[env_index] = True
-                else:
-                    env_states[env_index] = next_state
 
             if done_flags.any():
                 env_hist.reset(as_tensor(done_flags, device = device))
 
     # world model update helper
-
-    wm_fields = ('state', 'action', 'next_state', 'terminal', 'reward')
 
     def update_world_model(num_updates: int, latent_scale: float | None = None):
         r_stats = buffer.field_stats('reward', filter_fields = real_only)
@@ -834,19 +1021,7 @@ def main(
                 print(f'reached eval return {eval_mean:.1f} >= {target_return:.1f} at iter {iteration}, stopping early', flush = True)
                 break
 
-    for env in envs:
-        env.close()
-
-    # record final trajectories from best checkpoint
-
-    if num_record_episodes > 0:
-        ckpt_path = out_path / 'actor.pt'
-        if ckpt_path.exists():
-            ema_actor.ema_model.load_state_dict(torch.load(ckpt_path, map_location = device, weights_only = True))
-
-        trajectories_dir = out_path / 'trajectories'
-        final_mean, final_std = evaluate(env_name, ema_actor.ema_model, device, num_episodes = num_record_episodes, seed_base = 20_000, record_dir = trajectories_dir)
-        print(f'saved {num_record_episodes} trajectories to {trajectories_dir} (return {final_mean:.1f} ± {final_std:.1f})', flush = True)
+    finish_and_record(ema_actor.ema_model, record_mp4 = save_mp4)
 
 if __name__ == '__main__':
     fire.Fire(main)

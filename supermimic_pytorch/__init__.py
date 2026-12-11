@@ -31,7 +31,8 @@ from supermimic_pytorch.policy_opt import (
     PolicyAction,
     PolicyRollout,
     PolicyOptLosses,
-    PolicyOptStats
+    PolicyOptStats,
+    project_conflicting_grads
 )
 
 from supermimic_pytorch.ensemble import (
