@@ -1,6 +1,6 @@
 [project]
 name = "supermimic-pytorch"
-version = "0.3.2"
+version = "0.3.3"
 description = "Unofficial implementation of Supermimic, Scaling Humanoid Whole-Body Control with One Differentiable World Model"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -31,8 +31,8 @@ dependencies = [
     "ema-pytorch>=0.8.3",
     "torch>=2.5",
     "torch-einops-utils>=0.2.10",
-    "x-mlps-pytorch>=0.6.14",
-    "x-ppo>=0.1.2"
+    "x-mlps-pytorch>=0.7.2",
+    "x-ppo>=0.1.4"
 ]
 
 [project.urls]

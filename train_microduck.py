@@ -20,6 +20,9 @@
 Train a bipedal walking gait on Pollen Robotics' MicroDuck from scratch with SuperMimic.
 Zero gait priors: no CPG, no phase clock, no Raibert heuristic, no reference mocap,
 and no privileged root velocity in the deployable actor.
+
+Pass --use_contact_aux to enable 2-foot anticipatory contact prediction (0.40s lookahead):
+    uv run train_microduck.py --use_contact_aux
 """
 
 from __future__ import annotations
@@ -56,7 +59,7 @@ from torch_einops_utils import frozen, pad_right_at_dim, safe_cat, temp_eval
 from torch_einops_utils.shape import size
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
 
-from supermimic_pytorch import Critic, HistoryWindow, SuperMimic, WorldModel, WorldModelTrainer
+from supermimic_pytorch import AnticipatoryContactHead, Critic, HistoryWindow, SuperMimic, WorldModel, WorldModelTrainer
 
 # physics constants (matching pollen-robotics/microduck_rl)
 
@@ -305,6 +308,7 @@ class MicroDuckActor(Module):
     def __init__(self, obs_window = 6, action_window = 3, dim_hidden = 256, depth = 3):
         super().__init__()
         self.dim_action = NUM_JOINTS
+        self.dim_hidden = dim_hidden
         self.obs_history = HistoryWindow(obs_window, DIM_PROPRIO, pad_mode = 'replicate')
         self.action_history = HistoryWindow(action_window, NUM_JOINTS, lag = 1, pad_mode = 'zero')
         self.dim_in = obs_window * DIM_PROPRIO + action_window * NUM_JOINTS
@@ -312,10 +316,16 @@ class MicroDuckActor(Module):
         init.orthogonal_(self.net.layers[-1][0].weight, gain = 0.01)
         init.zeros_(self.net.layers[-1][0].bias)
 
-    def forward(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
+    def latent(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
         x = torch.cat(x, dim = -1) if isinstance(x, (list, tuple)) else x
         pad = self.dim_in - size(x, '... [d]')
-        return self.net(pad_right_at_dim(x, pad, dim = -1) if pad > 0 else x).tanh()
+        h = pad_right_at_dim(x, pad, dim = -1) if pad > 0 else x
+        for layer in self.net.layers[:-1]:
+            h = layer(h)
+        return h
+
+    def forward(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
+        return self.net.layers[-1](self.latent(x)).tanh()
 
 class MicroDuckDeployPolicy:
     def __init__(self, actor: MicroDuckActor, obs_normalizer, batch_size: int, device: torch.device, noise = 0.0):
@@ -330,13 +340,17 @@ class MicroDuckDeployPolicy:
         obs_w, self.obs_cache = self.actor.obs_history.step(obs, self.obs_cache)
         past_act = self.actor.action_history.read(self.action_cache)
 
-        rho = 0.90 if random else 0.85
-        self.ar_noise = rho * self.ar_noise + math.sqrt(1. - rho * rho) * torch.randn_like(self.ar_noise)
+        if random or self.noise > 0.0:
+            rho = 0.90 if random else 0.85
+            self.ar_noise = rho * self.ar_noise + math.sqrt(1. - rho * rho) * torch.randn_like(self.ar_noise)
+
         if random:
             action = (self.ar_noise * 0.55).clamp(-1., 1.)
         else:
             feat = safe_cat((rearrange(obs_w, 'b w d -> b (w d)'), rearrange(past_act, 'b w d -> b (w d)')), dim = -1)
-            action = (self.actor(feat) + self.ar_noise * self.noise).clamp(-1., 1.)
+            action = self.actor(feat)
+            if self.noise > 0.0:
+                action = (action + self.ar_noise * self.noise).clamp(-1., 1.)
 
         self.action_cache = self.actor.action_history.push(action, self.action_cache)
         return action
@@ -598,6 +612,13 @@ def train(
     hpo_wm_updates: int | None = None,
     hpo_wm_replay_ratio: float | None = None,
     hpo_eval_every = 10,
+    use_contact_aux = False,
+    contact_aux_weight = 0.5,
+    contact_num_bins = 4,
+    contact_bin_width = 5,
+    contact_bin_mode = 'any',
+    contact_aux_updates = 4,
+    contact_aux_lr = 3e-4,
     device: str | None = None,
 ):
     alternating = num_cycles > 1
@@ -713,6 +734,73 @@ def train(
     critic_opt = AdamW(critic.parameters(), lr = 3e-4, weight_decay = 1e-5)
     deploy = MicroDuckDeployPolicy(actor, supermimic.obs_normalizer, num_envs, dev, noise = 0.18)
 
+    contact_head = contact_opt = contact_stats = None
+    if use_contact_aux:
+        contact_head = AnticipatoryContactHead.from_supermimic(
+            supermimic,
+            NUM_FEET,
+            num_bins = contact_num_bins,
+            bin_width = contact_bin_width,
+            bin_mode = contact_bin_mode,
+            num_feet = NUM_FEET,
+        ).to(dev)
+        contact_opt = AdamW(contact_head.parameters(), lr = contact_aux_lr, weight_decay = 0.)
+        print(
+            f'[MicroDuck] anticipatory contact aux: {NUM_FEET} feet, '
+            f'{contact_num_bins} bins x {contact_bin_width} steps ({contact_head.horizon * STEP_DT:.2f}s), weight {contact_aux_weight}',
+            flush = True,
+        )
+
+    def contact_log(stats):
+        if not exists(stats):
+            return {}, ''
+        return dict(contact_foot_acc = round(stats.foot_acc, 4), contact_loss = round(stats.loss, 4)), f'c_acc {stats.foot_acc*100:4.1f}% | '
+
+    def step_contact_aux(a_opt, c_opt, *, max_age: int | None = None):
+        if not exists(contact_head):
+            return None
+
+        t0_idx = seed_horizon - 1
+        seq_len = t0_idx + contact_head.horizon
+        sample_kw = dict(max_age = max_age, fallback_on_empty = True) if exists(max_age) else dict(mixture = recent_mix)
+        last_stats = None
+
+        opts = tuple(opt for opt in (a_opt, c_opt, contact_opt) if exists(opt))
+
+        for mod in (actor, critic, contact_head):
+            mod.train()
+
+        for _ in range(contact_aux_updates):
+            try:
+                sb = buffer.sample(
+                    batch_size,
+                    horizon = seq_len,
+                    filter_fields = real_only,
+                    window_filter_mode = 'all',
+                    to_named_tuple = ('state', 'action', 'contacts'),
+                    device = dev,
+                    **sample_kw,
+                )
+            except ValueError:
+                return last_stats
+
+            a_loss, c_loss, last_stats = contact_head.actor_critic_losses(supermimic, sb.state, sb.action, sb.contacts, t0 = t0_idx)
+            total = contact_aux_weight * (a_loss + c_loss)
+
+            for opt in opts:
+                opt.zero_grad(set_to_none = True)
+
+            total.backward()
+
+            for mod in (actor, critic, contact_head):
+                clip_grad_norm_(mod.parameters(), 0.5)
+
+            for opt in opts:
+                opt.step()
+                opt.zero_grad(set_to_none = True)
+
+        return last_stats
+
     def collect_sm(n_steps: int, *, random = False, noise = 0.18, pad_terminals = True):
         nonlocal total_steps
         deploy.noise = noise
@@ -791,7 +879,7 @@ def train(
                 world_model_batch_size = batch_size,
                 world_model_replay_fn = sample_wm_replay if hpo_wm_replay_ratio > 0. else None,
                 world_model_replay_ratio = hpo_wm_replay_ratio,
-                on_rollout = store_po_rollout if (alternating or hpo_wm_replay_ratio > 0.) else None,
+                on_rollout = store_po_rollout if (alternating or hpo_wm_replay_ratio > 0. or use_contact_aux) else None,
                 sync_ema_critic = True,
             )
         return po
@@ -839,8 +927,9 @@ def train(
                 nonlocal best_sm_score, best_overall_return
                 ev = evaluate_microduck(mj_model, ema_actor.ema_model, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
                 elapsed = time.perf_counter() - t0
-                history.append(dict(phase = 'supermimic', cycle = cycle, iteration = global_iter, env_steps = total_steps, elapsed_s = round(elapsed, 1), wm_loss = round(wm_loss, 5), **ev))
-                print(f'[SuperMimic c{cycle}] it {it:3d} | steps {total_steps:6d} | wm {wm_loss:.4f} | {format_gait(ev)} | {elapsed:5.1f}s', flush = True)
+                c_extra, c_str = contact_log(contact_stats)
+                history.append(dict(phase = 'supermimic', cycle = cycle, iteration = global_iter, env_steps = total_steps, elapsed_s = round(elapsed, 1), wm_loss = round(wm_loss, 5), **c_extra, **ev))
+                print(f'[SuperMimic c{cycle}] it {it:3d} | steps {total_steps:6d} | wm {wm_loss:.4f} | {c_str}{format_gait(ev)} | {elapsed:5.1f}s', flush = True)
                 score = gait_score(ev)
                 if is_first_cycle and score > best_sm_score:
                     best_sm_score = score
@@ -919,6 +1008,11 @@ def train(
                             c_loss = supermimic.critic_loss(torch.cat((rb.state, rb.next_state[:, -1:]), dim = 1), r_rews, pred_terminal = rb.terminal, lam = 0.95)
                         critic_opt.zero_grad(); c_loss.backward(); clip_grad_norm_(critic.parameters(), 1.0); critic_opt.step(); supermimic.update_ema()
 
+                if use_contact_aux:
+                    contact_stats = step_contact_aux(actor_opt, critic_opt, max_age = 12_000 if is_continuation else None)
+                    ema_actor.update()
+                    supermimic.update_ema()
+
                 if it % eval_every == 0 or it == sm_iters:
                     log_sm_eval(it)
 
@@ -977,21 +1071,26 @@ def train(
                 stats = po.step(get_state, step_env, hpo_rollout_steps)
                 if stats.wm_loss > 0.:
                     wm_loss = stats.wm_loss
+                if use_contact_aux:
+                    contact_stats = step_contact_aux(po.actor_optimizer, po.critic_optimizer, max_age = 12_000)
+                    po.sync_target_critic()
 
                 if po_it % hpo_eval_every == 0 or po_it == hpo_iterations:
                     ev = evaluate_microduck(mj_model, actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
                     elapsed = time.perf_counter() - t0
+                    c_extra, c_str = contact_log(contact_stats)
                     history.append(dict(
                         phase = policy_opt_method, cycle = cycle, iteration = global_iter, po_iteration = po_it,
                         env_steps = total_steps, elapsed_s = round(elapsed, 1),
                         action_std = round(stats.action_std, 4), max_abs_log_ratio = round(stats.max_abs_log_ratio, 4),
                         critic_ev = round(stats.critic_ev, 4), actor_loss = round(stats.actor_loss, 5),
                         critic_loss = round(stats.critic_loss, 5), wm_loss = round(stats.wm_loss, 5),
+                        **c_extra,
                         **ev
                     ))
                     wm_str = f'wm {stats.wm_loss:.4f} | ' if hpo_wm_updates > 0 else ''
                     print(
-                        f'[{method_tag} c{cycle}] it {po_it:3d} | steps {total_steps:6d} | {wm_str}std {stats.action_std:.3f} | '
+                        f'[{method_tag} c{cycle}] it {po_it:3d} | steps {total_steps:6d} | {wm_str}{c_str}std {stats.action_std:.3f} | '
                         f'R² {stats.critic_ev:.2f} | max|lr| {stats.max_abs_log_ratio:.2f} | {format_gait(ev)} | {elapsed:5.1f}s',
                         flush = True,
                     )

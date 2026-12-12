@@ -6,7 +6,8 @@
 #     "mujoco>=3.2",
 #     "ema-pytorch>=0.8.3",
 #     "einops>=0.8.1",
-#     "x-mlps-pytorch>=0.6.14",
+#     "x-mlps-pytorch>=0.7.2",
+#     "x-ppo>=0.1.4",
 #     "fire",
 #     "imageio",
 #     "imageio-ffmpeg",
@@ -30,6 +31,12 @@ Controlled scientific comparison of:
   2. `supermimic_ppo`     - Alternating 80/20 hybrid (80% SuperMimic WM-BPTT / 20% PPO bursts)
   3. `supermimic`         - Pure SuperMimic (3x 768x3 ensemble + H=8 BPTT + real Critic)
   4. `ppo`                - Pure on-policy PPO (via SuperMimic PolicyOptimizer / x-ppo)
+  5. `vision_dagger` /    - 3-camera VisionSimba (x-mlps-pytorch) student distilled via x-ppo
+     `--distill-vision`     `DaggerDistiller` from a privileged teacher (zero privileged object
+                            state at deployment; `--blind-student` runs a proprio-only control)
+
+Selectable `--shape` objects: `cube` (default), `tri_prism`, `tetrahedron`, `octahedron`,
+`dodecahedron`, `icosahedron` (each writes to `./results_allegro_se3/<shape>` with shape presets).
 """
 
 from __future__ import annotations
@@ -56,19 +63,21 @@ from PIL import Image, ImageDraw, ImageFont
 import torch
 import torch.nn.functional as F
 from torch import Tensor, as_tensor
-from torch.nn import Module, SiLU, init
+from torch.nn import Identity, Linear, Module, RMSNorm, SiLU, init
 from torch.nn.utils import clip_grad_norm_, clip_grad_value_
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from einops import rearrange
+from einops import rearrange, repeat
 from ema_pytorch import EMA
 from memmap_replay_buffer import StreamReplayBuffer
 from torch_einops_utils import frozen, pad_right_at_dim, safe_cat, temp_eval
 from torch_einops_utils.shape import size
+from x_mlps_pytorch import VisionSimba
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
+from x_ppo import DaggerDistiller, mse_loss
 
-from supermimic_pytorch import Critic, HistoryWindow, SuperMimic, WorldModel, WorldModelEnsemble, WorldModelTrainer
+from supermimic_pytorch import Critic, HistoryWindow, SuperMimic, WelfordNormalizer, WorldModel, WorldModelEnsemble, WorldModelTrainer
 
 # physics & task constants (16-DoF Wonik Allegro Hand, 20 Hz control, FULL 6-DoF SE(3) freejoint cube)
 
@@ -101,6 +110,41 @@ CUBE_HALF = 0.037                             # 7.4 cm cube (proportional to the
 CUBE_MASS = 0.18                              # 180 g (~0.44 g/cm^3, realistic Rubik's speedcube inertia)
 ACTION_SCALE = 0.55
 
+SHAPES = ('cube', 'tri_prism', 'tetrahedron', 'octahedron', 'dodecahedron', 'icosahedron')
+SHARP_SHAPES = ('tri_prism', 'tetrahedron')
+
+# Sharp-vertex shapes (r_out / r_in >= 2.0) use full H=8 WM-BPTT to cross the initial
+# exploration moat, then hand off to Phase-2 PPO grounding as soon as spin breaks out
+# (>= 0.90 mean revs) before sharp-corner WM contact bias suppresses survival.
+SHAPE_PRESETS = dict(
+    default = dict(
+        total_env_steps = 1_400_000,
+        cotrain_polish_revs = None,
+        polish_lr = 4.0e-5,
+        polish_std = 0.22,
+    ),
+    sharp = dict(
+        total_env_steps = 2_400_000,
+        cotrain_polish_revs = 0.90,
+        polish_lr = 1.1e-4,
+        polish_std = 0.28,
+    ),
+)
+SHAPE_PALETTE = (
+    (0.96, 0.86, 0.18),  # yellow (+Z top)
+    (0.90, 0.22, 0.22),  # red
+    (0.18, 0.45, 0.88),  # blue
+    (0.18, 0.72, 0.35),  # green
+    (0.95, 0.55, 0.12),  # orange
+    (0.70, 0.25, 0.82),  # purple
+    (0.12, 0.74, 0.78),  # teal
+    (0.93, 0.36, 0.62),  # coral-pink
+    (0.55, 0.80, 0.18),  # lime
+    (0.28, 0.34, 0.76),  # indigo
+    (0.92, 0.68, 0.16),  # amber-gold
+    (0.84, 0.24, 0.50),  # magenta
+)
+
 TIP_BODIES = ('ff_tip', 'mf_tip', 'rf_tip', 'th_tip')
 FINGER_PREFIXES = ('ff_', 'mf_', 'rf_', 'th_')
 
@@ -126,6 +170,16 @@ CUBE_INIT_POS = np.array([-0.018, -0.003, 0.052], dtype = np.float64)
 
 DIM_STATE = 59
 DIM_OBS = 59
+DIM_PROPRIO = NUM_JOINTS * 2                  # 32-d deployable hand proprioception ONLY: q_rel (16) + dq (16)
+DIM_PRIV = DIM_STATE - DIM_PROPRIO            # 27-d privileged object state (teacher & training-only aux head)
+
+VISION_NUM_VIEWS = 3
+VISION_IMG_SIZE = 48
+VISION_C = 3
+VISION_CAM_AZIMUTHS = (15.0, 135.0, 255.0)    # 3 fixed cameras spaced 120 deg apart, centered on hand + object
+VISION_CAM_ELEVATION = -38.0
+VISION_CAM_DISTANCE = 0.255
+VISION_CAM_LOOKAT_Z_OFFSET = 0.006
 
 DROP_DIST_THR = 0.090  # cube center > 9.0 cm from settled palm center -> dropped!
 DROP_Z_THR = 0.020     # cube center falls below 2.0 cm -> dropped!
@@ -134,6 +188,19 @@ DROP_Z_THR = 0.020     # cube center falls below 2.0 cm -> dropped!
 
 def exists(v):
     return v is not None
+
+def default(v, d):
+    return v if exists(v) else d
+
+def unit(v: np.ndarray) -> np.ndarray:
+    v = np.asarray(v, dtype = np.float64)
+    return v / np.linalg.norm(v)
+
+def drop_z_threshold(obj_target_z: float, base: float = DROP_Z_THR) -> float:
+    return min(base, float(obj_target_z) - 0.034)
+
+def default_out_dir(shape: str | None, out_dir: str | None) -> str:
+    return out_dir or ('./results_allegro_se3' if shape in (None, 'cube') else f'./results_allegro_se3/{shape}')
 
 def select_device(device_str: str | None = None) -> torch.device:
     if exists(device_str):
@@ -185,7 +252,7 @@ def annotate_frame(frame: np.ndarray, header: str, footer: str, accent_rgb: tupl
     img = Image.fromarray(frame)
     draw = ImageDraw.Draw(img)
     w, h = img.size
-    font_h = load_hud_font(16)
+    font_h = load_hud_font(13 if len(header) > 44 else 16)
     font_f = load_hud_font(13)
 
     draw.rectangle([0, 0, w, 32], fill = (18, 22, 30))
@@ -218,7 +285,235 @@ def ensure_allegro_mjcf(cache_dir: Path | None = None) -> Path:
             urllib.request.urlretrieve(ALLEGRO_RAW + rel, dst)
     return dst_root / 'right_hand.xml'
 
-def build_allegro_cube_model(mjcf_path: Path) -> tuple[mujoco.MjModel, np.ndarray]:
+def _rot_align(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
+    a, b = unit(v_from), unit(v_to)
+    c = float(np.dot(a, b))
+    if c > 1.0 - 1e-10:
+        return np.eye(3)
+    if c < -1.0 + 1e-10:
+        seed = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        axis = unit(seed - np.dot(seed, a) * a)
+        return 2.0 * np.outer(axis, axis) - np.eye(3)
+    v = np.cross(a, b)
+    s = np.linalg.norm(v)
+    K = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+    return np.eye(3) + K + K @ K * ((1.0 - c) / (s * s))
+
+def _convex_faces_from_normals(verts: np.ndarray, normals: list[np.ndarray], tol: float = 1e-5) -> list[list[int]]:
+    faces = []
+    for n in normals:
+        n = unit(n)
+        projs = verts @ n
+        idx = np.flatnonzero(projs >= projs.max() - tol)
+        pts = verts[idx]
+        center = pts.mean(axis = 0)
+        ref = pts[0] - center
+        u = unit(ref - np.dot(ref, n) * n)
+        v = np.cross(n, u)
+        order = np.argsort(np.arctan2((pts - center) @ v, (pts - center) @ u))
+        faces.append([int(idx[k]) for k in order])
+    faces.sort(key = lambda f: -verts[f].mean(axis = 0)[2])
+    return faces
+
+def _graph_color_faces(faces: list[list[int]], num_colors: int) -> list[int]:
+    n = len(faces)
+    edge_to_faces: dict[tuple[int, int], list[int]] = {}
+    for fi, f in enumerate(faces):
+        for k in range(len(f)):
+            a, b = f[k], f[(k + 1) % len(f)]
+            edge_to_faces.setdefault((min(a, b), max(a, b)), []).append(fi)
+
+    adj = [set() for _ in range(n)]
+    for fs in edge_to_faces.values():
+        if len(fs) == 2:
+            adj[fs[0]].add(fs[1])
+            adj[fs[1]].add(fs[0])
+
+    colors = [-1] * n
+    usage = [0] * num_colors
+    colors[0] = 0
+    usage[0] = 1
+    for fi in range(1, n):
+        used = {colors[nb] for nb in adj[fi] if colors[nb] >= 0}
+        start = 1 if n <= num_colors else 0
+        cands = [c for c in range(start, num_colors) if c not in used] or [c for c in range(num_colors) if c not in used]
+        best = min(cands, key = lambda c: (usage[c], c))
+        colors[fi] = best
+        usage[best] += 1
+    return colors
+
+def make_polyhedron(shape: str) -> tuple[np.ndarray, list[list[int]], float]:
+    """Exact vertices (V, 3), CCW polygon faces (+Z top face first when flat), and mass (kg)."""
+    phi = (1.0 + math.sqrt(5.0)) / 2.0
+    inv_phi = 1.0 / phi
+
+    if shape == 'tri_prism':
+        r_xy, hz = 0.045, 0.035
+        angles = [math.pi / 2.0 + 2.0 * math.pi * k / 3.0 for k in range(3)]
+        verts = np.array(
+            [[r_xy * math.cos(a), r_xy * math.sin(a),  hz] for a in angles]
+            + [[r_xy * math.cos(a), r_xy * math.sin(a), -hz] for a in angles],
+            dtype = np.float64,
+        )
+        faces = [[0, 1, 2], [5, 4, 3], [0, 3, 4, 1], [1, 4, 5, 2], [2, 5, 3, 0]]
+        return verts, faces, 0.15
+
+    if shape == 'tetrahedron':
+        # NOTE: currently unsolved from scratch (open exploration challenge; physically rotatable —
+        # a trained tri_prism policy transfers zero-shot at +1.62 revs / 98% survival, but from-scratch
+        # cotrain stalls in the static wedge local optimum).
+        r_base = 0.059
+        h = math.sqrt(2.0 / 3.0) * math.sqrt(3.0) * r_base
+        angles = [math.pi / 2.0 + 2.0 * math.pi * k / 3.0 for k in range(3)]
+        verts = np.array(
+            [[r_base * math.cos(a), r_base * math.sin(a), -0.25 * h] for a in angles] + [[0.0, 0.0, 0.75 * h]],
+            dtype = np.float64,
+        )
+        return verts, [[0, 1, 3], [1, 2, 3], [2, 0, 3], [2, 1, 0]], 0.15
+
+    if shape == 'octahedron':
+        raw = np.array([[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]], dtype = np.float64) * 0.062
+        rot = _rot_align(np.array([1.0, 1.0, 1.0]), np.array([0.0, 0.0, 1.0]))
+        verts = raw @ rot.T
+        normals = [np.array([sx, sy, sz], dtype = np.float64) @ rot.T for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+        return verts, _convex_faces_from_normals(verts, normals), 0.17
+
+    ico_dirs = np.array(
+        [[0.0, s1 * phi, s2] for s1 in (-1, 1) for s2 in (-1, 1)]
+        + [[s1 * phi, s2, 0.0] for s1 in (-1, 1) for s2 in (-1, 1)]
+        + [[s2, 0.0, s1 * phi] for s1 in (-1, 1) for s2 in (-1, 1)],
+        dtype = np.float64,
+    )
+    dod_dirs = np.array(
+        [[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+        + [[0.0, s1 * inv_phi, s2 * phi] for s1 in (-1, 1) for s2 in (-1, 1)]
+        + [[s1 * inv_phi, s2 * phi, 0.0] for s1 in (-1, 1) for s2 in (-1, 1)]
+        + [[s1 * phi, 0.0, s2 * inv_phi] for s1 in (-1, 1) for s2 in (-1, 1)],
+        dtype = np.float64,
+    )
+
+    if shape == 'dodecahedron':
+        rot = _rot_align(ico_dirs[0], np.array([0.0, 0.0, 1.0]))
+        verts = (dod_dirs / np.linalg.norm(dod_dirs[0]) * 0.0505) @ rot.T
+        return verts, _convex_faces_from_normals(verts, [n @ rot.T for n in ico_dirs]), 0.18
+
+    if shape == 'icosahedron':
+        rot = _rot_align(dod_dirs[0], np.array([0.0, 0.0, 1.0]))
+        verts = (ico_dirs / np.linalg.norm(ico_dirs[0]) * 0.0510) @ rot.T
+        return verts, _convex_faces_from_normals(verts, [n @ rot.T for n in dod_dirs]), 0.18
+
+    raise ValueError(f'unknown polyhedron shape: {shape}')
+
+def _make_face_texture(rgb: tuple[float, float, float], label: str, *, is_top_arrow: bool = False, size_px: int = 128) -> np.ndarray:
+    img = Image.new('RGB', (size_px, size_px), tuple(int(round(c * 255)) for c in rgb))
+    draw = ImageDraw.Draw(img)
+    luma = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+    fg = (24, 28, 36) if luma > 0.58 else (248, 250, 252)
+
+    if is_top_arrow:
+        cx, cy = size_px // 2, size_px // 2
+        draw.rectangle([cx - 26, cy - 8, cx + 14, cy + 8], fill = (28, 30, 36))
+        draw.rectangle([cx + 10, cy - 18, cx + 26, cy + 18], fill = (218, 36, 36))
+    else:
+        font = load_hud_font(42 if len(label) == 1 else 30)
+        bbox = draw.textbbox((0, 0), label, font = font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        draw.text(((size_px - tw) // 2 - bbox[0], (size_px - th) // 2 - bbox[1] - 4), label, fill = fg, font = font)
+        uw = max(18, tw + 4)
+        uy = (size_px + th) // 2 + 4
+        draw.rectangle([(size_px - uw) // 2, uy, (size_px + uw) // 2, uy + 4], fill = fg)
+
+    return np.asarray(img, dtype = np.uint8).ravel()
+
+def _add_polyhedron_object(spec: mujoco.MjSpec, shape: str) -> np.ndarray:
+    verts, faces, mass = make_polyhedron(shape)
+
+    body_tris = [idx for f in faces for k in range(1, len(f) - 1) for idx in (f[0], f[k], f[k + 1])]
+    body_mesh = spec.add_mesh(name = f'{shape}_body_mesh')
+    body_mesh.uservert = verts.reshape(-1).astype(np.float32)
+    body_mesh.userface = np.array(body_tris, dtype = np.int32)
+
+    init_pos = CUBE_INIT_POS.copy()
+    init_pos[2] = (CUBE_INIT_POS[2] - CUBE_HALF) - float(verts[:, 2].min()) + 0.002
+
+    obj = spec.worldbody.add_body(name = 'cube', pos = init_pos.tolist())
+    obj.add_freejoint(name = 'cube_freejoint')
+    obj.add_geom(
+        name = 'cube_geom',
+        type = mujoco.mjtGeom.mjGEOM_MESH,
+        meshname = f'{shape}_body_mesh',
+        mass = mass,
+        friction = [0.85, 0.005, 0.001],
+        rgba = [0.95, 0.95, 0.95, 1.0],
+        condim = 3,
+        priority = 0,
+        solref = [0.025, 1.0],
+        solimp = [0.9, 0.95, 0.001, 0.5, 2],
+    )
+
+    face_colors = _graph_color_faces(faces, min(len(SHAPE_PALETTE), max(6, len(faces))))
+    inset, offset = 0.83, 0.0010
+
+    for fi, f in enumerate(faces):
+        pts = verts[f]
+        center = pts.mean(axis = 0)
+        n = unit(np.cross(pts[1] - pts[0], pts[2] - pts[0]))
+        if np.dot(n, center) < 0:
+            n = -n
+            pts = pts[::-1]
+
+        ref_up = np.array([0.0, 0.0, 1.0]) if abs(n[2]) < 0.85 else np.array([0.0, 1.0, 0.0])
+        v_ax = unit(ref_up - np.dot(ref_up, n) * n)
+        u_ax = unit(np.cross(v_ax, n))
+
+        back_verts = center + inset * (pts - center)
+        front_verts = back_verts + offset * n
+        m = len(front_verts)
+        all_verts = np.concatenate((front_verts, back_verts), axis = 0)
+
+        rel = back_verts - center
+        p2 = np.stack((rel @ u_ax, rel @ v_ax), axis = -1)
+        e2 = np.roll(p2, -1, axis = 0) - p2
+        elen = np.linalg.norm(e2, axis = -1)
+        valid = elen > 1e-9
+        r_in = float(np.min(np.abs(p2[valid, 0] * e2[valid, 1] - p2[valid, 1] * e2[valid, 0]) / elen[valid])) if valid.any() else float(np.max(np.linalg.norm(p2, axis = -1)))
+        uv_scale = (0.28 if m == 3 else 0.34) / max(r_in, 1e-6)
+        front_uvs = np.stack((0.5 + p2[:, 0] * uv_scale, 0.5 - p2[:, 1] * uv_scale), axis = -1).clip(0.02, 0.98)
+        all_uvs = np.concatenate((front_uvs, np.array([[0.02, 0.02]])), axis = 0)
+
+        cap_tris = [i for k in range(1, m - 1) for i in (0, k, k + 1, m, m + k + 1, m + k)]
+        cap_uvs = [i for k in range(1, m - 1) for i in (0, k, k + 1, m, m, m)]
+        side_tris = [i for k in range(m) for kn in ((k + 1) % m,) for i in (k, m + k, m + kn, k, m + kn, kn)]
+        f_tris = cap_tris + side_tris
+        f_uv_tris = cap_uvs + [m] * len(side_tris)
+
+        mname = f'{shape}_face_{fi}'
+        fm = spec.add_mesh(name = mname)
+        fm.uservert = all_verts.reshape(-1).astype(np.float32)
+        fm.userface = np.array(f_tris, dtype = np.int32)
+        fm.usertexcoord = all_uvs.reshape(-1).astype(np.float32)
+        fm.userfacetexcoord = np.array(f_uv_tris, dtype = np.int32)
+
+        tname = f'{shape}_tex_{fi}'
+        tex_data = _make_face_texture(SHAPE_PALETTE[face_colors[fi] % len(SHAPE_PALETTE)], str(fi + 1), is_top_arrow = (fi == 0 and n[2] > 0.8))
+        spec.add_texture(
+            name = tname, type = mujoco.mjtTexture.mjTEXTURE_2D,
+            width = 128, height = 128, nchannel = 3, data = tex_data,
+            colorspace = mujoco.mjtColorSpace.mjCOLORSPACE_LINEAR,
+        )
+        mat = spec.add_material(name = f'{shape}_mat_{fi}', rgba = [1.0, 1.0, 1.0, 1.0], specular = 0.08, shininess = 0.2)
+        mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = tname
+
+        obj.add_geom(
+            name = f'face_vis_{fi}', type = mujoco.mjtGeom.mjGEOM_MESH, meshname = mname,
+            material = f'{shape}_mat_{fi}', contype = 0, conaffinity = 0, mass = 0.0, group = 0,
+        )
+
+    return init_pos
+
+def build_allegro_cube_model(mjcf_path: Path, shape: str = 'cube') -> tuple[mujoco.MjModel, np.ndarray]:
+    assert shape in SHAPES, f'unknown shape: {shape} (expected one of {SHAPES})'
+
     spec = mujoco.MjSpec.from_file(str(mjcf_path))
     spec.option.timestep = PHYSICS_DT
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
@@ -249,65 +544,69 @@ def build_allegro_cube_model(mjcf_path: Path) -> tuple[mujoco.MjModel, np.ndarra
         castshadow = False,
     )
 
-    cube = spec.worldbody.add_body(name = 'cube', pos = CUBE_INIT_POS.tolist())
-    cube.add_freejoint(name = 'cube_freejoint')
-    cube.add_geom(
-        name = 'cube_geom',
-        type = mujoco.mjtGeom.mjGEOM_BOX,
-        size = [CUBE_HALF, CUBE_HALF, CUBE_HALF],
-        mass = CUBE_MASS,
-        friction = [0.85, 0.005, 0.001],
-        rgba = [0.95, 0.95, 0.95, 1.0],
-        condim = 3,
-        priority = 0,
-        solref = [0.025, 1.0],
-        solimp = [0.9, 0.95, 0.001, 0.5, 2],
-    )
-
-    # 6 distinct colored face patches + crisp directional pointer on +Z face so every 3D revolution is crystal clear
-    s, t = CUBE_HALF * 0.82, 0.0012
-    for fname, fpos, fsize, frgba in (
-        ('xp', [ CUBE_HALF, 0, 0], [t, s, s], [0.90, 0.22, 0.22, 1.0]),  # red (+X)
-        ('xm', [-CUBE_HALF, 0, 0], [t, s, s], [0.95, 0.55, 0.12, 1.0]),  # orange (-X)
-        ('yp', [0,  CUBE_HALF, 0], [s, t, s], [0.18, 0.72, 0.35, 1.0]),  # green (+Y)
-        ('ym', [0, -CUBE_HALF, 0], [s, t, s], [0.18, 0.45, 0.88, 1.0]),  # blue (-Y)
-        ('zp', [0, 0,  CUBE_HALF], [s, s, t], [0.96, 0.86, 0.18, 1.0]),  # yellow (+Z)
-        ('zm', [0, 0, -CUBE_HALF], [s, s, t], [0.70, 0.25, 0.82, 1.0]),  # purple (-Z)
-    ):
+    if shape == 'cube':
+        init_pos = CUBE_INIT_POS.copy()
+        cube = spec.worldbody.add_body(name = 'cube', pos = init_pos.tolist())
+        cube.add_freejoint(name = 'cube_freejoint')
         cube.add_geom(
-            name = f'cube_face_{fname}',
+            name = 'cube_geom',
             type = mujoco.mjtGeom.mjGEOM_BOX,
-            pos = fpos,
-            size = fsize,
-            rgba = frgba,
+            size = [CUBE_HALF, CUBE_HALF, CUBE_HALF],
+            mass = CUBE_MASS,
+            friction = [0.85, 0.005, 0.001],
+            rgba = [0.95, 0.95, 0.95, 1.0],
+            condim = 3,
+            priority = 0,
+            solref = [0.025, 1.0],
+            solimp = [0.9, 0.95, 0.001, 0.5, 2],
+        )
+
+        # 6 distinct colored face patches + crisp directional pointer on +Z face so every 3D revolution is crystal clear
+        s, t = CUBE_HALF * 0.82, 0.0012
+        for fname, fpos, fsize, frgba in (
+            ('xp', [ CUBE_HALF, 0, 0], [t, s, s], [0.90, 0.22, 0.22, 1.0]),  # red (+X)
+            ('xm', [-CUBE_HALF, 0, 0], [t, s, s], [0.95, 0.55, 0.12, 1.0]),  # orange (-X)
+            ('yp', [0,  CUBE_HALF, 0], [s, t, s], [0.18, 0.72, 0.35, 1.0]),  # green (+Y)
+            ('ym', [0, -CUBE_HALF, 0], [s, t, s], [0.18, 0.45, 0.88, 1.0]),  # blue (-Y)
+            ('zp', [0, 0,  CUBE_HALF], [s, s, t], [0.96, 0.86, 0.18, 1.0]),  # yellow (+Z)
+            ('zm', [0, 0, -CUBE_HALF], [s, s, t], [0.70, 0.25, 0.82, 1.0]),  # purple (-Z)
+        ):
+            cube.add_geom(
+                name = f'cube_face_{fname}',
+                type = mujoco.mjtGeom.mjGEOM_BOX,
+                pos = fpos,
+                size = fsize,
+                rgba = frgba,
+                contype = 0,
+                conaffinity = 0,
+                mass = 0.0,
+                group = 0,
+            )
+
+        cube.add_geom(
+            name = 'cube_top_arrow_stem',
+            type = mujoco.mjtGeom.mjGEOM_BOX,
+            pos = [CUBE_HALF * 0.25, 0.0, CUBE_HALF + 0.0015],
+            size = [CUBE_HALF * 0.48, CUBE_HALF * 0.12, 0.0010],
+            rgba = [0.12, 0.12, 0.15, 1.0],
             contype = 0,
             conaffinity = 0,
             mass = 0.0,
             group = 0,
         )
-
-    cube.add_geom(
-        name = 'cube_top_arrow_stem',
-        type = mujoco.mjtGeom.mjGEOM_BOX,
-        pos = [CUBE_HALF * 0.25, 0.0, CUBE_HALF + 0.0015],
-        size = [CUBE_HALF * 0.48, CUBE_HALF * 0.12, 0.0010],
-        rgba = [0.12, 0.12, 0.15, 1.0],
-        contype = 0,
-        conaffinity = 0,
-        mass = 0.0,
-        group = 0,
-    )
-    cube.add_geom(
-        name = 'cube_top_arrow_tip',
-        type = mujoco.mjtGeom.mjGEOM_BOX,
-        pos = [CUBE_HALF * 0.65, 0.0, CUBE_HALF + 0.0015],
-        size = [CUBE_HALF * 0.14, CUBE_HALF * 0.28, 0.0010],
-        rgba = [0.85, 0.14, 0.14, 1.0],
-        contype = 0,
-        conaffinity = 0,
-        mass = 0.0,
-        group = 0,
-    )
+        cube.add_geom(
+            name = 'cube_top_arrow_tip',
+            type = mujoco.mjtGeom.mjGEOM_BOX,
+            pos = [CUBE_HALF * 0.65, 0.0, CUBE_HALF + 0.0015],
+            size = [CUBE_HALF * 0.14, CUBE_HALF * 0.28, 0.0010],
+            rgba = [0.85, 0.14, 0.14, 1.0],
+            contype = 0,
+            conaffinity = 0,
+            mass = 0.0,
+            group = 0,
+        )
+    else:
+        init_pos = _add_polyhedron_object(spec, shape)
 
     model = spec.compile()
     model.actuator_gainprm[:, 0] = 3.5
@@ -335,7 +634,7 @@ def build_allegro_cube_model(mjcf_path: Path) -> tuple[mujoco.MjModel, np.ndarra
     d = mujoco.MjData(model)
     d.qpos[:NUM_JOINTS] = HOME_QPOS
     d.ctrl[:NUM_JOINTS] = HOME_QPOS
-    d.qpos[NUM_JOINTS : NUM_JOINTS + 3] = CUBE_INIT_POS
+    d.qpos[NUM_JOINTS : NUM_JOINTS + 3] = init_pos
     d.qpos[NUM_JOINTS + 3 : NUM_JOINTS + 7] = [1.0, 0.0, 0.0, 0.0]
     mujoco.mj_forward(model, d)
     mujoco.mj_step(model, d, nstep = 200)
@@ -358,6 +657,7 @@ class AllegroCubeEnvs:
     ):
         self.model = model
         self.obj_target_pos = np.asarray(obj_target_pos, dtype = np.float64)
+        self.drop_z_thr = drop_z_threshold(self.obj_target_pos[2])
         self.num_envs = int(num_envs)
         self.horizon = int(horizon)
         self.reset_noise_scale = float(reset_noise_scale)
@@ -501,7 +801,7 @@ class AllegroCubeEnvs:
                 st, dist, obj_z = self._pack_state(d, lin_v, ang_v)
                 next_states[i] = st
                 next_contacts[i] = c_now
-                dropped = (dist > DROP_DIST_THR) or (obj_z < DROP_Z_THR)
+                dropped = (dist > DROP_DIST_THR) or (obj_z < self.drop_z_thr)
                 terms[i] = dropped
                 truncs[i] = (self.steps[i] >= self.horizon) and not dropped
 
@@ -523,14 +823,15 @@ def cube_drop_termination(
     obj_target_z: float = 0.055,
     dist_thresh: float = 0.089,
     dist_sharpness: float = 250.0,
-    z_thresh: float = 0.0205,
+    z_thresh: float | None = None,
     z_sharpness: float = 250.0,
 ) -> Tensor:
     pos_rel = next_states[..., 32:35]
     dist = pos_rel.square().sum(dim = -1).clamp(min = 1e-10).sqrt()
     obj_z = pos_rel[..., 2] + obj_target_z
+    z_thr = default(z_thresh, drop_z_threshold(obj_target_z, base = 0.0205))
     p_far = torch.sigmoid((dist - dist_thresh) * dist_sharpness)
-    p_low = torch.sigmoid((z_thresh - obj_z) * z_sharpness)
+    p_low = torch.sigmoid((z_thr - obj_z) * z_sharpness)
     return (1.0 - (1.0 - p_far) * (1.0 - p_low)).clamp(0.0, 1.0)
 
 class InHandRotateReward(Module):
@@ -558,7 +859,8 @@ class InHandRotateReward(Module):
         dist = dist_sq.clamp(min = 1e-10).sqrt()
         drift_excess = F.relu(dist - 0.022).clamp(max = 0.07)
         obj_z = obj_pos_rel[..., 2] + self.obj_target_z
-        centered = torch.exp(-dist_sq / (0.035 ** 2)) * torch.sigmoid((obj_z - 0.028) * 120.0)
+        z_cent = min(0.028, self.obj_target_z - 0.026)
+        centered = torch.exp(-dist_sq / (0.035 ** 2)) * torch.sigmoid((obj_z - z_cent) * 120.0)
         p_drop = cube_drop_termination(next_states, obj_target_z = self.obj_target_z)
 
         # Globally concave Z-rotation reward (linear below +5 rad/s, smoothly capped above, NO state multiplier):
@@ -620,13 +922,16 @@ class AllegroDeployPolicy:
         obs_w, self.obs_cache = self.actor.obs_history.step(obs, self.obs_cache)
         past_act = self.actor.action_history.read(self.action_cache)
 
-        rho = 0.85 if random else 0.82
-        self.ar_noise = rho * self.ar_noise + math.sqrt(1.0 - rho * rho) * torch.randn_like(self.ar_noise)
+        if random or self.noise > 0.0:
+            rho = 0.85 if random else 0.82
+            self.ar_noise = rho * self.ar_noise + math.sqrt(1.0 - rho * rho) * torch.randn_like(self.ar_noise)
         if random:
             action = (self.ar_noise * 0.50).clamp(-1.0, 1.0)
         else:
             feat = safe_cat((rearrange(obs_w, 'b w d -> b (w d)'), rearrange(past_act, 'b w d -> b (w d)')), dim = -1)
-            action = (self.actor(feat) + self.ar_noise * self.noise).clamp(-1.0, 1.0)
+            action = self.actor(feat)
+            if self.noise > 0.0:
+                action = (action + self.ar_noise * self.noise).clamp(-1.0, 1.0)
 
         self.action_cache = self.actor.action_history.push(action, self.action_cache)
         return action
@@ -643,6 +948,8 @@ MODE_META = dict(
     supermimic = ('SuperMimic', (31, 119, 180)),
     supermimic_ppo = ('SuperMimic + PPO', (44, 160, 44)),
     cotrain = ('Co-Train PPO+WM', (148, 103, 189)),
+    vision_dagger = ('Vision Student (3-Cam)', (23, 190, 207)),
+    blind_dagger = ('Blind Student (Proprio)', (127, 127, 127)),
 )
 
 @torch.no_grad()
@@ -725,38 +1032,11 @@ def evaluate_allegro(
     mean_revs = mean_rot_rad / (2.0 * math.pi)
 
     if should_render:
-        # Replay recorded qpos_hist of the best episode bit-exactly (zero MPS batch-size divergence)
-        best_idx = int(np.argmax(ret_acc))
-        best_yaw = float(yaws[best_idx])
-        r_data = mujoco.MjData(model)
-        renderer = mujoco.Renderer(model, height = 480, width = 480)
-        cam = mujoco.MjvCamera()
-        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-        cam.lookat[:] = [obj_target_pos[0], obj_target_pos[1], obj_target_pos[2] + 0.008]
-        cam.distance = 0.275
-        cam.azimuth = 135
-        cam.elevation = -46
-        frames = []
-        try:
-            for step_idx in range(horizon):
-                r_data.qpos[:] = qpos_hist[step_idx, best_idx]
-                mujoco.mj_forward(model, r_data)
-                renderer.update_scene(r_data, camera = cam)
-                raw = renderer.render().copy()
-                revs_cur = float(rot_hist[step_idx, best_idx]) / (2.0 * math.pi)
-                r_ret = float(ret_hist[step_idx, best_idx])
-                status = 'DROPPED' if bool(drop_hist[step_idx, best_idx]) else 'IN-HAND'
-                header = f'{render_label} | mean {mean_revs:+.2f} rev'
-                footer = f't={(step_idx+1)*STEP_DT:4.1f}s | {revs_cur:+.2f} rev ({revs_cur*360:+4.0f}d) | y{math.degrees(best_yaw):+4.0f} | r {r_ret:4.1f} | {status}'
-                frames.append(annotate_frame(raw, header, footer, accent_rgb = render_accent))
-        finally:
-            renderer.close()
-        if frames:
-            render_path.parent.mkdir(parents = True, exist_ok = True)
-            imageio.mimsave(render_path, frames, fps = CONTROL_HZ, codec = 'libx264', quality = 8, macro_block_size = 1)
-            imageio.mimsave(render_path.with_suffix('.webp'), frames[::2], fps = CONTROL_HZ // 2, loop = 0, quality = 72, method = 4)
-            idx = np.linspace(0, len(frames) - 1, min(6, len(frames)), dtype = int)
-            imageio.imwrite(render_path.with_name(f'filmstrip_{render_path.stem}.png'), np.concatenate([frames[j] for j in idx], axis = 1))
+        render_eval_video(
+            model, obj_target_pos, qpos_hist, rot_hist, ret_hist, drop_hist, yaws,
+            ret_acc = ret_acc, mean_revs = mean_revs, render_path = render_path,
+            render_label = render_label, render_accent = render_accent,
+        )
 
     return dict(
         ev_return = float(ret_acc.mean()),
@@ -813,7 +1093,7 @@ def save_run_plot(history: list[dict], out_path: Path, title: str):
         ax.legend(fontsize = 8)
 
     color_segments(axes[0, 0], 'ev_return', 'Undiscounted Return', 'Episode Return (8s, 6-DoF SE3)')
-    color_segments(axes[0, 1], 'ev_revs', 'Full Revolutions', 'Net World-Z Cube Revolutions (8s)')
+    color_segments(axes[0, 1], 'ev_revs', 'Full Revolutions', 'Net World-Z Object Revolutions (8s)')
     color_segments(axes[1, 0], 'ev_survival', 'Survival %', '3D In-Hand Survival %', scale = 100.0)
     axes[1, 0].set_ylim(-5, 105)
     color_segments(axes[1, 1], 'ev_omega_z', 'rad / s', 'Mean World-Z Angular Velocity (rad/s)')
@@ -823,18 +1103,849 @@ def save_run_plot(history: list[dict], out_path: Path, title: str):
     fig.savefig(out_path, bbox_inches = 'tight')
     plt.close(fig)
 
+# multi-view 3-camera vision student (VisionSimba from x-mlps-pytorch + DaggerDistiller from x-ppo)
+
+def make_camera(lookat: np.ndarray, distance: float, azimuth: float, elevation: float) -> mujoco.MjvCamera:
+    cam = mujoco.MjvCamera()
+    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    cam.lookat[:] = lookat
+    cam.distance = distance
+    cam.azimuth = azimuth
+    cam.elevation = elevation
+    return cam
+
+class MultiViewHandRenderer:
+    """Renders 3 fixed camera angles spaced 120 deg around the static palm-cradle workspace."""
+
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        obj_target_pos: np.ndarray,
+        img_size: int = VISION_IMG_SIZE,
+        azimuths: tuple[float, ...] = VISION_CAM_AZIMUTHS,
+        elevation: float = VISION_CAM_ELEVATION,
+        distance: float = VISION_CAM_DISTANCE,
+        lookat_z_offset: float = VISION_CAM_LOOKAT_Z_OFFSET,
+    ):
+        self.img_size = int(img_size)
+        self.azimuths = tuple(float(a) for a in azimuths)
+        self.num_views = len(self.azimuths)
+        self.lookat = np.array([obj_target_pos[0], obj_target_pos[1], obj_target_pos[2] + lookat_z_offset], dtype = np.float64)
+
+        self.renderer = mujoco.Renderer(model, height = self.img_size, width = self.img_size)
+        self.cameras = [make_camera(self.lookat, distance, az, elevation) for az in self.azimuths]
+
+    def render_one(self, data: mujoco.MjData) -> np.ndarray:
+        """Returns (V, 3, H, W) uint8 RGB array."""
+        views = np.empty((self.num_views, VISION_C, self.img_size, self.img_size), dtype = np.uint8)
+        for v, cam in enumerate(self.cameras):
+            self.renderer.update_scene(data, camera = cam)
+            views[v] = np.transpose(self.renderer.render(), (2, 0, 1))
+        return views
+
+    def render_batch(self, datas: list[mujoco.MjData]) -> np.ndarray:
+        """Returns (B, V, 3, H, W) uint8 RGB array."""
+        return np.stack([self.render_one(d) for d in datas], axis = 0)
+
+    def close(self):
+        if exists(self.renderer):
+            self.renderer.close()
+            self.renderer = None
+
+def compose_vision_hud_frame(
+    hero_rgb: np.ndarray,
+    cam_views_chw: np.ndarray | None,
+    azimuths: tuple[float, ...],
+    header: str,
+    footer: str,
+    accent_rgb: tuple[int, int, int] = (23, 190, 207),
+) -> np.ndarray:
+    hero = annotate_frame(hero_rgb, header, footer, accent_rgb = accent_rgb)
+    if not exists(cam_views_chw):
+        return hero
+
+    tile_sz = hero.shape[0] // len(azimuths)
+    font_cam = load_hud_font(12)
+    tiles = []
+    for vi, az in enumerate(azimuths):
+        im = Image.fromarray(np.transpose(cam_views_chw[vi], (1, 2, 0))).resize((tile_sz, tile_sz), Image.NEAREST)
+        draw = ImageDraw.Draw(im)
+        draw.rectangle([0, 0, tile_sz, 20], fill = (18, 22, 30))
+        draw.rectangle([0, 0, 4, 20], fill = accent_rgb)
+        draw.text((8, 3), f'Cam {vi + 1} ({int(az)}deg)', fill = (235, 242, 250), font = font_cam)
+        draw.rectangle([0, 0, tile_sz - 1, tile_sz - 1], outline = (45, 55, 70), width = 1)
+        tiles.append(np.asarray(im))
+
+    strip = np.concatenate(tiles, axis = 0)
+    if strip.shape[0] < hero.shape[0]:
+        pad = np.full((hero.shape[0] - strip.shape[0], tile_sz, 3), 18, dtype = np.uint8)
+        strip = np.concatenate((strip, pad), axis = 0)
+    return np.concatenate((hero, strip), axis = 1)
+
+def render_eval_video(
+    model: mujoco.MjModel,
+    obj_target_pos: np.ndarray,
+    qpos_hist: np.ndarray,
+    rot_hist: np.ndarray,
+    ret_hist: np.ndarray,
+    drop_hist: np.ndarray,
+    yaws: np.ndarray,
+    *,
+    ret_acc: np.ndarray,
+    mean_revs: float,
+    render_path: Path,
+    render_label: str,
+    render_accent: tuple[int, int, int],
+    cam_img_size: int | None = None,
+):
+    best_idx = int(np.argmax(ret_acc))
+    best_yaw = float(yaws[best_idx])
+    horizon = qpos_hist.shape[0]
+
+    r_data = mujoco.MjData(model)
+    hero_renderer = mujoco.Renderer(model, height = 480, width = 480)
+    cam_renderer = MultiViewHandRenderer(model, obj_target_pos, img_size = cam_img_size) if exists(cam_img_size) else None
+    hero_cam = make_camera(np.array([obj_target_pos[0], obj_target_pos[1], obj_target_pos[2] + 0.008]), 0.275, 135.0, -46.0)
+
+    frames = []
+    try:
+        for t in range(horizon):
+            r_data.qpos[:] = qpos_hist[t, best_idx]
+            mujoco.mj_forward(model, r_data)
+            hero_renderer.update_scene(r_data, camera = hero_cam)
+            raw = hero_renderer.render().copy()
+            cam_views = cam_renderer.render_one(r_data) if exists(cam_renderer) else None
+            revs_cur = float(rot_hist[t, best_idx]) / (2.0 * math.pi)
+            status = 'DROPPED' if bool(drop_hist[t, best_idx]) else 'IN-HAND'
+            header = f'{render_label} | mean {mean_revs:+.2f} rev'
+            footer = f't={(t+1)*STEP_DT:4.1f}s | {revs_cur:+.2f} rev ({revs_cur*360:+4.0f}d) | y{math.degrees(best_yaw):+4.0f} | r {float(ret_hist[t, best_idx]):4.1f} | {status}'
+            frames.append(compose_vision_hud_frame(
+                raw, cam_views,
+                cam_renderer.azimuths if exists(cam_renderer) else VISION_CAM_AZIMUTHS,
+                header, footer, accent_rgb = render_accent,
+            ))
+    finally:
+        hero_renderer.close()
+        if exists(cam_renderer):
+            cam_renderer.close()
+
+    if frames:
+        render_path.parent.mkdir(parents = True, exist_ok = True)
+        imageio.mimsave(render_path, frames, fps = CONTROL_HZ, codec = 'libx264', quality = 8, macro_block_size = 1)
+        imageio.mimsave(render_path.with_suffix('.webp'), frames[::2], fps = CONTROL_HZ // 2, loop = 0, quality = 72, method = 4)
+        idx = np.linspace(0, len(frames) - 1, min(6, len(frames)), dtype = int)
+        imageio.imwrite(render_path.with_name(f'filmstrip_{render_path.stem}.png'), np.concatenate([frames[j] for j in idx], axis = 1))
+
+class AllegroVisionStudentActor(Module):
+    """
+    Visuomotor student policy encoded with multi-view `VisionSimba` (`x-mlps-pytorch`).
+    Takes ONLY deployable hand proprioception (32-d), past actions, and 3 fixed camera views;
+    zero privileged object state ever enters this module.
+    """
+
+    def __init__(
+        self,
+        obs_window: int = 3,
+        action_window: int = 2,
+        vis_window: int = 3,
+        img_size: int = VISION_IMG_SIZE,
+        num_views: int = VISION_NUM_VIEWS,
+        vision_dim: int = 48,
+        vision_depth: int = 2,
+        vision_dim_proj: int = 24,
+        vision_dim_out: int = 128,
+        vision_downsample_factor: int = 8,
+        vision_share_params: bool = False,
+        vision_view_embed_mode: str = 'film',
+        vision_combine_views: str = 'concat',
+        vision_pool_weight: float | str | None = None,
+        dim_hidden: int = 384,
+        depth: int = 3,
+        use_vision: bool = True,
+        predict_aux_priv: bool = True,
+    ):
+        super().__init__()
+        self.obs_window = int(obs_window)
+        self.action_window = int(action_window)
+        self.vis_window = int(vis_window)
+        self.img_size = int(img_size)
+        self.num_views = int(num_views)
+        self.dim_action = NUM_JOINTS
+        self.dim_hidden = int(dim_hidden)
+        self.depth = int(depth)
+        self.use_vision = bool(use_vision)
+
+        self.proprio_norm = WelfordNormalizer(DIM_PROPRIO)
+        self.proprio_history = HistoryWindow(self.obs_window, DIM_PROPRIO, pad_mode = 'replicate')
+        self.action_history = HistoryWindow(self.action_window, NUM_JOINTS, lag = 1, pad_mode = 'zero')
+
+        dim_proprio_flat = self.obs_window * DIM_PROPRIO
+        dim_act_flat = self.action_window * NUM_JOINTS
+
+        if self.use_vision:
+            self.vision_encoder = VisionSimba(
+                dim = vision_dim,
+                channels = self.vis_window * VISION_C,
+                dim_out = vision_dim_out,
+                depth = vision_depth,
+                expansion_factor = 2.0,
+                dim_proj = vision_dim_proj,
+                image_size = (self.img_size, self.img_size),
+                downsample_factor = vision_downsample_factor,
+                coord_conv = True,
+                pool_weight = vision_pool_weight,
+                num_views = self.num_views,
+                share_params = vision_share_params,
+                view_embed_mode = vision_view_embed_mode,
+                combine_views = vision_combine_views,
+            )
+            dim_vis_total = int(self.vision_encoder.dim_out)
+            self.vision_norm = RMSNorm(dim_vis_total)
+        else:
+            self.vision_encoder = None
+            self.vision_norm = None
+            dim_vis_total = 0
+
+        self.dim_vis_total = dim_vis_total
+        self.dim_in = dim_proprio_flat + dim_act_flat + dim_vis_total
+
+        self.aux_feat = Identity()
+        self.net = NormedMLP(self.dim_in, *([self.dim_hidden] * self.depth), NUM_JOINTS, activation = SiLU())
+        init.orthogonal_(self.net.layers[-1][0].weight, gain = 0.01)
+        init.zeros_(self.net.layers[-1][0].bias)
+
+        # Training-only / diagnostic head predicting normalized 27-d object state from (vision + proprio)
+        self.aux_priv_head = NormedMLP(dim_vis_total + dim_proprio_flat, 256, DIM_PRIV, activation = SiLU()) if predict_aux_priv else None
+
+    def init_proprio_norm_from_teacher(self, teacher_obs_norm: WelfordNormalizer):
+        dev = self.proprio_norm.mean.device
+        self.proprio_norm.mean.copy_(teacher_obs_norm.mean[:DIM_PROPRIO].to(dev))
+        self.proprio_norm.m2.copy_(teacher_obs_norm.m2[:DIM_PROPRIO].to(dev))
+        self.proprio_norm.count.copy_(teacher_obs_norm.count.to(dev))
+        self.proprio_norm.freeze()
+
+    def encode_vision(self, vision_w: Tensor) -> Tensor:
+        imgs = rearrange(vision_w, 'b w v c h w2 -> b v (w c) h w2')
+        imgs = imgs.float() * (2.0 / 255.0) - 1.0 if imgs.dtype == torch.uint8 else imgs.float() * 2.0 - 1.0
+        return self.vision_norm(self.vision_encoder(imgs))
+
+    def _extract_features(self, state: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+        proprio_w, past_act = state['proprio'], state['past_act']
+        assert proprio_w.shape[-1] == DIM_PROPRIO, f'expected {DIM_PROPRIO}-d unprivileged proprio, got {proprio_w.shape[-1]}'
+
+        proprio_flat = rearrange(self.proprio_norm.normalize(proprio_w), 'b w d -> b (w d)')
+        act_flat = rearrange(past_act, 'b w d -> b (w d)')
+
+        if self.use_vision:
+            vis_feat = self.encode_vision(state['vision'])
+            aux_in = self.aux_feat(torch.cat((vis_feat, proprio_flat), dim = -1))
+            return torch.cat((proprio_flat, act_flat, vis_feat), dim = -1), aux_in
+
+        return torch.cat((proprio_flat, act_flat), dim = -1), self.aux_feat(proprio_flat)
+
+    def forward(self, state: dict[str, Tensor], *, return_aux: bool = False):
+        feat, aux_in = self._extract_features(state)
+        action = self.net(feat).tanh()
+        if return_aux:
+            return action, (self.aux_priv_head(aux_in) if exists(self.aux_priv_head) else None)
+        return action
+
+    def predict_aux(self, state: dict[str, Tensor]) -> Tensor | None:
+        return self.aux_priv_head(self._extract_features(state)[1]) if exists(self.aux_priv_head) else None
+
+class AllegroVisionDeployPolicy:
+    """Deployable vision student rollout wrapper (strictly unprivileged proprio + 3-camera RGB)."""
+
+    def __init__(self, actor: AllegroVisionStudentActor, batch_size: int, device: torch.device):
+        self.actor = actor
+        self.device = device
+        self.proprio_cache = None
+        self.action_cache = actor.action_history.init_cache(int(batch_size), device = device)
+        self.vision_buf: Tensor | None = None
+
+    def _step_vision(self, vision_uint8: np.ndarray | Tensor | None) -> Tensor | None:
+        if not self.actor.use_vision:
+            return None
+        assert exists(vision_uint8), '3-camera vision frames required when actor.use_vision=True'
+        v = torch.as_tensor(vision_uint8, dtype = torch.uint8, device = self.device)
+        if not exists(self.vision_buf):
+            self.vision_buf = repeat(v, 'b v c h w -> b t v c h w', t = self.actor.vis_window).contiguous()
+        elif self.actor.vis_window > 1:
+            self.vision_buf = torch.cat((self.vision_buf[:, 1:], v.unsqueeze(1)), dim = 1)
+        else:
+            self.vision_buf = v.unsqueeze(1)
+        return self.vision_buf
+
+    def __call__(self, proprio: Tensor, vision: np.ndarray | Tensor | None = None, *, return_aux: bool = False):
+        assert proprio.shape[-1] == DIM_PROPRIO, f'expected {DIM_PROPRIO}-d unprivileged proprio, got {proprio.shape[-1]}'
+        proprio_w, self.proprio_cache = self.actor.proprio_history.step(proprio, self.proprio_cache)
+        past_act = self.actor.action_history.read(self.action_cache)
+
+        state = dict(proprio = proprio_w, past_act = past_act)
+        vision_w = self._step_vision(vision)
+        if exists(vision_w):
+            state['vision'] = vision_w
+
+        out = self.actor(state, return_aux = return_aux)
+        action = out[0] if return_aux else out
+        self.action_cache = self.actor.action_history.push(action, self.action_cache)
+        return out
+
+class AllegroVisionDaggerEnv:
+    """Vectorized env adapter for `x_ppo.DaggerDistiller` synchronizing executed-action history."""
+
+    def __init__(
+        self,
+        envs: AllegroCubeEnvs,
+        mv_renderer: MultiViewHandRenderer | None,
+        teacher_obs_norm: WelfordNormalizer,
+        obs_window: int = 3,
+        action_window: int = 2,
+        device: torch.device = torch.device('cpu'),
+    ):
+        self.envs = envs
+        self.mv_renderer = mv_renderer
+        self.teacher_obs_norm = teacher_obs_norm
+        self.device = device
+        self.num_envs = envs.num_envs
+
+        self.teacher_obs_history = HistoryWindow(obs_window, DIM_OBS, pad_mode = 'replicate')
+        self.action_history = HistoryWindow(action_window, NUM_JOINTS, lag = 1, pad_mode = 'zero')
+        self._teacher_obs_cache = None
+        self._action_cache = None
+
+    @torch.no_grad()
+    def _build_obs(self) -> dict[str, np.ndarray | Tensor]:
+        state_t = as_tensor(self.envs.states, device = self.device)
+        norm_state = self.teacher_obs_norm.normalize(state_t)
+        obs_w, self._teacher_obs_cache = self.teacher_obs_history.step(norm_state, self._teacher_obs_cache)
+        past_act = self.action_history.read(self._action_cache)
+        teacher_feat = safe_cat((rearrange(obs_w, 'b w d -> b (w d)'), rearrange(past_act, 'b w d -> b (w d)')), dim = -1)
+
+        obs: dict[str, np.ndarray | Tensor] = dict(
+            proprio = self.envs.states[:, :DIM_PROPRIO].copy(),
+            past_act = past_act.detach(),
+            teacher_feat = teacher_feat.detach(),
+            priv = norm_state[:, DIM_PROPRIO:].detach(),
+        )
+        if exists(self.mv_renderer):
+            obs['vision'] = self.mv_renderer.render_batch(self.envs.datas)
+        return obs
+
+    def reset(self):
+        self.envs.reset_all()
+        self._teacher_obs_cache = None
+        self._action_cache = self.action_history.init_cache(self.num_envs, device = self.device)
+        return self._build_obs(), {}
+
+    def step(self, actions):
+        act_t = as_tensor(actions, dtype = torch.float32, device = self.device).clamp(-1.0, 1.0)
+        self._action_cache = self.action_history.push(act_t, self._action_cache)
+
+        _, _, _, term, trunc, _, _ = self.envs.step(act_t.detach().cpu().numpy(), auto_reset = True)
+        done = term | trunc
+        if done.any():
+            done_t = as_tensor(done, dtype = torch.bool, device = self.device)
+            self._teacher_obs_cache = self.teacher_obs_history.reset(self._teacher_obs_cache, done_t)
+            self._action_cache = self.action_history.reset(self._action_cache, done_t)
+
+        return self._build_obs(), np.zeros(self.num_envs, dtype = np.float32), term, trunc, {}
+
+def make_vision_augment_fn(noise_std: float = 0.015, brightness_jitter: float = 0.05):
+    def augment(state: dict[str, Tensor]) -> dict[str, Tensor]:
+        if 'vision' not in state:
+            return state
+        vis = state['vision']
+        v = vis.float() * (1.0 / 255.0) if vis.dtype == torch.uint8 else vis.float()
+        if brightness_jitter > 0.0:
+            shape_b = (v.shape[0], 1, 1, 1, 1, 1)
+            scale = 1.0 + torch.empty(shape_b, device = v.device).uniform_(-brightness_jitter, brightness_jitter)
+            shift = torch.empty(shape_b, device = v.device).uniform_(-brightness_jitter * 0.5, brightness_jitter * 0.5)
+            v = v * scale + shift
+        if noise_std > 0.0:
+            v = v + torch.randn_like(v) * noise_std
+        return {**state, 'vision': v.clamp_(0.0, 1.0)}
+    return augment
+
+@torch.no_grad()
+def evaluate_allegro_vision(
+    model: mujoco.MjModel,
+    obj_target_pos: np.ndarray,
+    student: AllegroVisionStudentActor,
+    device: torch.device,
+    *,
+    reward_fn: InHandRotateReward,
+    mv_renderer: MultiViewHandRenderer | None = None,
+    teacher_actor: AllegroHandActor | None = None,
+    teacher_obs_norm: WelfordNormalizer | None = None,
+    num_episodes: int = 16,
+    horizon: int = HORIZON,
+    render_path: Path | None = None,
+    render_label: str = 'Vision Student (3-Cam)',
+    render_accent: tuple[int, int, int] = (23, 190, 207),
+) -> dict:
+    envs = AllegroCubeEnvs(model, obj_target_pos, num_envs = num_episodes, horizon = horizon, seed = 99_000, reset_noise_scale = 0.0)
+    yaws = np.linspace(0.0, 2.0 * math.pi, num_episodes, endpoint = False)
+    envs.reset_all(clean = True, yaws = yaws)
+
+    owns_renderer = student.use_vision and not exists(mv_renderer)
+    if owns_renderer:
+        mv_renderer = MultiViewHandRenderer(model, obj_target_pos, img_size = student.img_size)
+
+    policy = AllegroVisionDeployPolicy(student, num_episodes, device)
+
+    # Passive diagnostic trackers against teacher & ground truth (NEVER enter the student)
+    track_teacher = exists(teacher_actor) and exists(teacher_obs_norm)
+    t_obs_cache = None
+    t_act_cache = teacher_actor.action_history.init_cache(num_episodes, device = device) if track_teacher else None
+    priv_mean = teacher_obs_norm.mean[DIM_PROPRIO:].to(device) if exists(teacher_obs_norm) else None
+    priv_std = teacher_obs_norm.std[DIM_PROPRIO:].to(device) if exists(teacher_obs_norm) else None
+
+    alive = np.ones(num_episodes, dtype = bool)
+    dropped = np.zeros(num_episodes, dtype = bool)
+    surv = np.zeros(num_episodes, dtype = np.int64)
+    rot_rad = np.zeros(num_episodes, dtype = np.float64)
+    ret_acc = np.zeros(num_episodes, dtype = np.float64)
+    pos_errs_mm, wz_list, da_sq, act_mse_list, priv_pos_mm_list, priv_wz_err_list = [], [], [], [], [], []
+    prev_act = None
+
+    should_render = exists(render_path)
+    qpos_hist = np.empty((horizon, num_episodes, model.nq), dtype = np.float64) if should_render else None
+    rot_hist = np.empty((horizon, num_episodes), dtype = np.float64) if should_render else None
+    ret_hist = np.empty((horizon, num_episodes), dtype = np.float64) if should_render else None
+    drop_hist = np.zeros((horizon, num_episodes), dtype = bool) if should_render else None
+
+    try:
+        with temp_eval(student):
+            for step_idx in range(horizon):
+                step_alive = alive.copy()
+                if alive.any():
+                    proprio_t = as_tensor(envs.states[:, :DIM_PROPRIO], device = device)
+                    vision_np = mv_renderer.render_batch(envs.datas) if student.use_vision else None
+                    out = policy(proprio_t, vision_np, return_aux = exists(student.aux_priv_head))
+                    act_t, pred_priv_norm = out if isinstance(out, tuple) else (out, None)
+                    actions = act_t.cpu().numpy()
+
+                    if track_teacher:
+                        t_obs = teacher_obs_norm.normalize(as_tensor(envs.states, device = device))
+                        t_obs_w, t_obs_cache = teacher_actor.obs_history.step(t_obs, t_obs_cache)
+                        t_feat = safe_cat((rearrange(t_obs_w, 'b w d -> b (w d)'), rearrange(teacher_actor.action_history.read(t_act_cache), 'b w d -> b (w d)')), dim = -1)
+                        with temp_eval(teacher_actor):
+                            t_act = teacher_actor(t_feat).cpu().numpy()
+                        act_mse_list.append(float(np.mean((actions[step_alive] - t_act[step_alive]) ** 2)))
+                        t_act_cache = teacher_actor.action_history.push(act_t, t_act_cache)
+
+                    if exists(pred_priv_norm) and exists(priv_mean):
+                        pred_priv = (pred_priv_norm * priv_std + priv_mean).cpu().numpy()
+                        true_priv = envs.states[:, DIM_PROPRIO:]
+                        priv_pos_mm_list.append(float(np.mean(np.linalg.norm(pred_priv[step_alive, :3] - true_priv[step_alive, :3], axis = -1) * 1000.0)))
+                        priv_wz_err_list.append(float(np.mean(np.abs(pred_priv[step_alive, 14] - true_priv[step_alive, 14]))))
+
+                    if exists(prev_act):
+                        da_sq.append(float(np.mean((actions[alive] - prev_act[alive]) ** 2)))
+                    prev_act = actions.copy()
+
+                    _, next_st, _, term, trunc, prev_acts_snap, dz_rad = envs.step(actions, auto_reset = False)
+                    step_rews = reward_fn(
+                        as_tensor(next_st, device = device),
+                        actions = as_tensor(actions, device = device),
+                        past_actions = as_tensor(prev_acts_snap, device = device),
+                    ).cpu().numpy()
+                    ret_acc[step_alive] += step_rews[step_alive]
+
+                    for i in np.flatnonzero(step_alive):
+                        rot_rad[i] += dz_rad[i]
+                        pos_errs_mm.append(float(np.linalg.norm(next_st[i, 32:35])) * 1000.0)
+                        wz_list.append(float(next_st[i, 46]))
+                        surv[i] += 1
+                        if term[i]:
+                            dropped[i] = True
+                            alive[i] = False
+                        elif trunc[i]:
+                            alive[i] = False
+
+                if should_render:
+                    for i in range(num_episodes):
+                        qpos_hist[step_idx, i] = envs.datas[i].qpos if (step_alive[i] or step_idx == 0) else qpos_hist[step_idx - 1, i]
+                    rot_hist[step_idx], ret_hist[step_idx], drop_hist[step_idx] = rot_rad, ret_acc, dropped
+                elif not alive.any():
+                    break
+    finally:
+        envs.close()
+        if owns_renderer and exists(mv_renderer):
+            mv_renderer.close()
+
+    mean_rot_rad = float(rot_rad.mean())
+    mean_revs = mean_rot_rad / (2.0 * math.pi)
+
+    if should_render:
+        render_eval_video(
+            model, obj_target_pos, qpos_hist, rot_hist, ret_hist, drop_hist, yaws,
+            ret_acc = ret_acc, mean_revs = mean_revs, render_path = render_path,
+            render_label = render_label, render_accent = render_accent,
+            cam_img_size = student.img_size if student.use_vision else None,
+        )
+
+    res = dict(
+        ev_return = float(ret_acc.mean()),
+        ev_rot_rad = mean_rot_rad,
+        ev_revs = mean_revs,
+        ev_omega_z = float(np.mean(wz_list)) if wz_list else 0.0,
+        ev_survival = float(surv.mean() / horizon),
+        ev_pos_err_mm = float(np.mean(pos_errs_mm)) if pos_errs_mm else 0.0,
+        ev_da_rms = float(math.sqrt(np.mean(da_sq))) if da_sq else 0.0,
+    )
+    if act_mse_list:
+        res['ev_act_mse'] = float(np.mean(act_mse_list))
+    if priv_pos_mm_list:
+        res['ev_priv_pos_mm'] = float(np.mean(priv_pos_mm_list))
+    if priv_wz_err_list:
+        res['ev_priv_wz_err'] = float(np.mean(priv_wz_err_list))
+    return res
+
+def save_dagger_plot(history: list[dict], teacher_ev: dict, out_path: Path, title: str):
+    if len(history) < 2:
+        return
+    fig, axes = plt.subplots(2, 2, figsize = (11.5, 7.2), dpi = 150)
+    steps_k = [h['env_steps'] / 1000.0 for h in history]
+
+    def plot_panel(ax, key, ylabel, plot_title, teacher_key = None, scale = 1.0, color = '#17becf'):
+        ax.plot(steps_k, [h[key] * scale for h in history], '-o', ms = 3.2, lw = 2.0, color = color, label = 'Student (No Priv)')
+        if exists(teacher_key) and teacher_key in teacher_ev:
+            ax.axhline(teacher_ev[teacher_key] * scale, ls = '--', lw = 1.6, color = '#9467bd', label = f'Privileged Teacher ({teacher_ev[teacher_key] * scale:.2f})')
+        ax.set(title = plot_title, xlabel = 'DAgger Env Steps (k)', ylabel = ylabel)
+        ax.grid(alpha = 0.3)
+        ax.legend(fontsize = 8)
+
+    plot_panel(axes[0, 0], 'ev_return', 'Undiscounted Return', 'Episode Return (8s, 6-DoF SE3)', teacher_key = 'ev_return')
+    plot_panel(axes[0, 1], 'ev_revs', 'Full Revolutions', 'Net World-Z Object Revolutions (8s)', teacher_key = 'ev_revs')
+    plot_panel(axes[1, 0], 'ev_survival', 'Survival %', '3D In-Hand Survival %', teacher_key = 'ev_survival', scale = 100.0)
+    axes[1, 0].set_ylim(-5, 105)
+
+    if 'ev_act_mse' in history[-1]:
+        ax = axes[1, 1]
+        ax.plot(steps_k, [h.get('ev_act_mse', float('nan')) for h in history], '-o', ms = 3.0, lw = 1.8, color = '#ff7f0e', label = 'Held-Out Action MSE')
+        if 'ev_priv_pos_mm' in history[-1]:
+            ax2 = ax.twinx()
+            ax2.plot(steps_k, [h.get('ev_priv_pos_mm', float('nan')) for h in history], '--s', ms = 2.6, lw = 1.5, color = '#2ca02c', label = 'Vision 3D Pos Err (mm)')
+            ax2.set_ylabel('3D Pos Err (mm)', color = '#2ca02c')
+            ax2.legend(loc = 'upper right', fontsize = 8)
+        ax.set(title = 'Imitation MSE & Vision 3D Pose Error', xlabel = 'DAgger Env Steps (k)', ylabel = 'Action MSE')
+        ax.grid(alpha = 0.3)
+        ax.legend(loc = 'upper left', fontsize = 8)
+    else:
+        plot_panel(axes[1, 1], 'ev_omega_z', 'rad / s', 'Mean World-Z Angular Velocity', teacher_key = 'ev_omega_z')
+
+    fig.suptitle(title, fontsize = 12, fontweight = 'bold')
+    fig.tight_layout()
+    fig.savefig(out_path, bbox_inches = 'tight')
+    plt.close(fig)
+
+def load_teacher_checkpoint(
+    teacher_ckpt: str | Path,
+    device: torch.device,
+    obs_window: int = 3,
+    action_window: int = 2,
+) -> tuple[AllegroHandActor, WelfordNormalizer, dict]:
+    ckpt = torch.load(teacher_ckpt, map_location = device, weights_only = False)
+    dim_hidden = int(ckpt['actor']['net.layers.0.0.weight'].shape[0])
+    depth = max(int(k.split('.')[2]) for k in ckpt['actor'] if k.startswith('net.layers.'))
+
+    teacher_actor = AllegroHandActor(obs_window = obs_window, action_window = action_window, dim_hidden = dim_hidden, depth = depth).to(device)
+    teacher_actor.load_state_dict(ckpt['actor'])
+    teacher_actor.eval().requires_grad_(False)
+
+    teacher_obs_norm = WelfordNormalizer(DIM_OBS).to(device)
+    teacher_obs_norm.load_state_dict(ckpt['obs_normalizer'])
+    teacher_obs_norm.freeze()
+    return teacher_actor, teacher_obs_norm, ckpt
+
+def resolve_teacher_ckpt(teacher_ckpt: str | None, out_dir: str | Path) -> Path:
+    if exists(teacher_ckpt):
+        path = Path(teacher_ckpt)
+        assert path.exists(), f'teacher_ckpt not found: {path}'
+        return path
+    for name in ('allegro_cotrain_best.pt', 'allegro_supermimic_ppo_best.pt', 'allegro_supermimic_best.pt', 'allegro_ppo_best.pt'):
+        cand = Path(out_dir) / name
+        if cand.exists():
+            return cand
+    raise FileNotFoundError('pass --teacher-ckpt=<path.pt> or run a teacher mode with --distill-vision')
+
+def train_vision_dagger(
+    teacher_ckpt: str | Path,
+    out_dir: str | Path = './results_allegro_se3/vision_dagger',
+    seed: int = 42,
+    shape: str | None = None,
+    obs_window: int = 3,
+    action_window: int = 2,
+    vis_window: int = 3,
+    vision_img_size: int = VISION_IMG_SIZE,
+    vision_dim: int = 48,
+    vision_depth: int = 2,
+    vision_dim_proj: int = 24,
+    vision_dim_out: int = 128,
+    vision_downsample_factor: int = 8,
+    vision_share_params: bool = False,
+    vision_view_embed_mode: str = 'film',
+    vision_combine_views: str = 'concat',
+    vision_pool_weight: float | str | None = None,
+    student_dim_hidden: int = 384,
+    student_depth: int = 3,
+    blind_student: bool = False,
+    # DAgger schedule & optimization (via x_ppo.DaggerDistiller)
+    dagger_num_envs: int = 16,
+    dagger_bc_steps: int = 320,
+    dagger_bc_epochs: int = 10,
+    dagger_iters: int = 40,
+    dagger_rollout_steps: int = 160,
+    dagger_epochs: int = 1,
+    dagger_batch_size: int = 128,
+    dagger_max_samples: int = 25_600,
+    dagger_buffer_size: int = 80_000,
+    dagger_lr: float = 3.0e-4,
+    dagger_lr_end: float = 3.0e-5,
+    dagger_weight_decay: float = 1e-4,
+    dagger_beta_start: float = 0.75,
+    dagger_beta_decay_frac: float = 0.30,
+    dagger_student_noise: float = 0.03,
+    dagger_aux_priv_weight: float = 0.5,
+    dagger_rep_align_weight: float = 0.25,
+    dagger_ema_beta: float = 0.985,
+    vision_aug_noise: float = 0.015,
+    vision_aug_brightness: float = 0.05,
+    dagger_eval_every: int = 4,
+    save_video: bool = True,
+    device: str | None = None,
+) -> dict:
+    dev = select_device(device)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents = True, exist_ok = True)
+    tag = 'blind_dagger' if blind_student else 'vision_dagger'
+    label, accent = MODE_META[tag]
+    use_vision = not blind_student
+
+    teacher_actor, teacher_obs_norm, teacher_ckpt_data = load_teacher_checkpoint(teacher_ckpt, dev, obs_window = obs_window, action_window = action_window)
+    shape = shape or teacher_ckpt_data.get('shape', 'cube')
+    shape_tag = f' [{shape}]' if shape != 'cube' else ''
+
+    mj_model, obj_target_pos = build_allegro_cube_model(ensure_allegro_mjcf(), shape = shape)
+    reward_fn = InHandRotateReward(obj_target_z = float(obj_target_pos[2])).to(dev)
+
+    teacher_ev = evaluate_allegro(mj_model, obj_target_pos, teacher_actor, teacher_obs_norm, dev, reward_fn = reward_fn)
+    print(f'[{tag}{shape_tag} s{seed} | TEACHER] {format_eval(teacher_ev)} | ckpt={teacher_ckpt}', flush = True)
+
+    student_cfg = dict(
+        obs_window = obs_window,
+        action_window = action_window,
+        vis_window = vis_window,
+        img_size = vision_img_size,
+        num_views = VISION_NUM_VIEWS,
+        vision_dim = vision_dim,
+        vision_depth = vision_depth,
+        vision_dim_proj = vision_dim_proj,
+        vision_dim_out = vision_dim_out,
+        vision_downsample_factor = vision_downsample_factor,
+        vision_share_params = vision_share_params,
+        vision_view_embed_mode = vision_view_embed_mode,
+        vision_combine_views = vision_combine_views,
+        vision_pool_weight = vision_pool_weight,
+        dim_hidden = student_dim_hidden,
+        depth = student_depth,
+        use_vision = use_vision,
+        predict_aux_priv = dagger_aux_priv_weight > 0.0,
+    )
+    student = AllegroVisionStudentActor(**student_cfg).to(dev)
+    student.init_proprio_norm_from_teacher(teacher_obs_norm)
+    ema_student = EMA(student, beta = dagger_ema_beta, include_online_model = False, update_after_step = 50, update_every = 1).to(dev)
+
+    teacher_hidden_dim = int(teacher_actor.net.layers[-1][0].in_features)
+    use_rep_align = dagger_rep_align_weight > 0.0
+    rep_proj = Linear(student_dim_hidden, teacher_hidden_dim).to(dev) if (use_rep_align and student_dim_hidden != teacher_hidden_dim) else None
+
+    opt_params = list(student.parameters()) + (list(rep_proj.parameters()) if exists(rep_proj) else [])
+    n_vis_params = sum(p.numel() for p in student.vision_encoder.parameters()) if use_vision else 0
+    print(
+        f'[{tag} s{seed}] VisionSimba views={VISION_NUM_VIEWS if use_vision else 0} '
+        f'({vision_img_size}x{vision_img_size}, w={vis_window}, share={vision_share_params}, comb={vision_combine_views}) | '
+        f'params={sum(p.numel() for p in student.parameters()):,} (vision={n_vis_params:,}) | dev={dev}',
+        flush = True,
+    )
+
+    total_grad_steps = (
+        max(1, math.ceil((dagger_num_envs * dagger_bc_steps) / dagger_batch_size) * dagger_bc_epochs)
+        + dagger_iters * max(1, math.ceil(dagger_max_samples / dagger_batch_size) * dagger_epochs)
+    )
+    optimizer = AdamW(opt_params, lr = dagger_lr, weight_decay = dagger_weight_decay)
+    scheduler = CosineAnnealingLR(optimizer, T_max = max(1, total_grad_steps), eta_min = dagger_lr_end)
+    grad_steps = 0
+
+    def on_train_step():
+        nonlocal grad_steps
+        grad_steps += 1
+        if grad_steps <= total_grad_steps:
+            scheduler.step()
+        ema_student.update()
+
+    train_envs = AllegroCubeEnvs(mj_model, obj_target_pos, num_envs = dagger_num_envs, horizon = HORIZON, seed = seed, reset_noise_scale = 1.0)
+    mv_renderer = MultiViewHandRenderer(mj_model, obj_target_pos, img_size = vision_img_size) if use_vision else None
+    dagger_env = AllegroVisionDaggerEnv(train_envs, mv_renderer, teacher_obs_norm, obs_window = obs_window, action_window = action_window, device = dev)
+
+    def student_state_fn(obs, info, step):
+        return dict(proprio = obs['proprio'], past_act = obs['past_act'], **({'vision': obs['vision']} if use_vision else {}))
+
+    aux_kw = dict(
+        aux_obs_fn = lambda obs, info, step: obs['priv'],
+        aux_layer = 'aux_feat',
+        aux_loss_fn = lambda feat, target: F.smooth_l1_loss(student.aux_priv_head(feat), target, beta = 0.5, reduction = 'none').mean(dim = -1),
+        aux_loss_weight = dagger_aux_priv_weight,
+    ) if (dagger_aux_priv_weight > 0.0 and exists(student.aux_priv_head)) else dict()
+
+    rep_kw = dict(
+        student_layer = f'net.layers.{student_depth - 1}',
+        teacher_layer = f'net.layers.{len(teacher_actor.net.layers) - 2}',
+        rep_align_weight = dagger_rep_align_weight,
+        rep_align_projector = rep_proj,
+    ) if use_rep_align else dict()
+
+    distiller = DaggerDistiller(
+        student,
+        teacher_actor,
+        env = dagger_env,
+        optimizer = optimizer,
+        student_state_fn = student_state_fn,
+        teacher_obs_fn = lambda obs, info, step: obs['teacher_feat'],
+        loss_fn = mse_loss,
+        buffer_size = dagger_buffer_size,
+        buffer_device = 'cpu',
+        history_windows = dict(proprio = obs_window, **({'vision': vis_window} if use_vision else {})),
+        augment_fn = make_vision_augment_fn(vision_aug_noise, vision_aug_brightness) if use_vision else None,
+        on_train_step = on_train_step,
+        max_samples = dagger_max_samples,
+        batch_size = dagger_batch_size,
+        epochs = dagger_epochs,
+        max_grad_norm = 1.0,
+        action_to_env_fn = lambda a: a.clamp(-1.0, 1.0),
+        device = dev,
+        **aux_kw,
+        **rep_kw,
+    )
+
+    t0 = time.perf_counter()
+    history: list[dict] = []
+    best_return = -float('inf')
+    ckpt_path = out_path / f'allegro_{tag}_best.pt'
+    last_ckpt_path = out_path / f'allegro_{tag}_last.pt'
+
+    def save_student_ckpt(eval_model: Module, path: Path, extra: dict = dict()):
+        torch.save(dict(
+            mode = tag, shape = shape, seed = seed, teacher_ckpt = str(teacher_ckpt), teacher_ev = teacher_ev,
+            student_cfg = student_cfg, student = eval_model.state_dict(), online_student = student.state_dict(),
+            obj_target_pos = obj_target_pos, env_steps = int(distiller.count), grad_steps = int(grad_steps),
+            history = history, **extra,
+        ), path)
+
+    def write_summary(best_final: dict | None = None) -> dict:
+        payload = dict(
+            mode = tag, shape = shape, seed = seed, teacher_ckpt = str(teacher_ckpt), teacher_ev = teacher_ev,
+            student_cfg = student_cfg, env_steps = int(distiller.count), grad_steps = int(grad_steps),
+            total_s = round(time.perf_counter() - t0, 2), history = history,
+            **({'best_final': best_final} if exists(best_final) else {}),
+        )
+        (out_path / f'metrics_{tag}.json').write_text(json.dumps(payload, indent = 2))
+        save_dagger_plot(history, teacher_ev, out_path / f'convergence_{tag}.png', title = f'Allegro 6-DoF SE(3){shape_tag} — {label} vs Privileged Teacher (seed {seed})')
+        return payload
+
+    def run_eval(it: int, beta: float, stats: dict):
+        nonlocal best_return
+        eval_model = ema_student.ema_model if grad_steps >= 50 else student
+        ev = evaluate_allegro_vision(
+            mj_model, obj_target_pos, eval_model, dev,
+            reward_fn = reward_fn, mv_renderer = mv_renderer,
+            teacher_actor = teacher_actor, teacher_obs_norm = teacher_obs_norm,
+        )
+        elapsed = time.perf_counter() - t0
+        bd = stats.get('loss_breakdown')
+        entry = dict(
+            iter = int(it), env_steps = int(distiller.count), grad_steps = int(grad_steps),
+            beta = round(float(beta), 3),
+            train_loss = round(float(stats.get('loss', float('nan'))), 5),
+            train_policy = round(float(bd.policy.item()), 5) if (exists(bd) and exists(bd.policy)) else None,
+            train_align = round(float(bd.alignment.item()), 5) if (exists(bd) and exists(bd.alignment)) else None,
+            train_aux = round(float(bd.aux.item()), 5) if (exists(bd) and exists(bd.aux)) else None,
+            elapsed_s = round(elapsed, 2),
+            **ev,
+        )
+        history.append(entry)
+
+        diag = f' | mse {ev["ev_act_mse"]:.4f}' if 'ev_act_mse' in ev else ''
+        if 'ev_priv_pos_mm' in ev:
+            diag += f' pos {ev["ev_priv_pos_mm"]:4.1f}mm wz_e {ev["ev_priv_wz_err"]:.2f}'
+        print(f'[{tag} s{seed} | it {it:2d}/{dagger_iters:2d} b={beta:.2f}] steps {distiller.count:7d} | {format_eval(ev)}{diag} | loss {entry["train_loss"]:.4f} | {elapsed:6.1f}s', flush = True)
+
+        if ev['ev_revs'] > max_revs:
+            max_revs = ev['ev_revs']
+        if ev['ev_return'] > best_return:
+            best_return = ev['ev_return']
+            save_student_ckpt(eval_model, ckpt_path, extra = dict(best = ev))
+        save_student_ckpt(eval_model, last_ckpt_path)
+        write_summary()
+        return ev
+
+    try:
+        # Iter 0: teacher-rollout BC warmup, then decay beta -> 0 for pure on-policy student DAgger
+        run_eval(0, 1.0, distiller.pretrain(steps = dagger_bc_steps, epochs = dagger_bc_epochs, return_loss_breakdown = True))
+
+        decay_iters = max(1, int(round(dagger_iters * dagger_beta_decay_frac)))
+        for it in range(1, dagger_iters + 1):
+            beta = max(0.0, dagger_beta_start * (1.0 - it / decay_iters)) if dagger_beta_decay_frac > 0.0 else 0.0
+            cur_noise = dagger_student_noise * max(0.0, 1.0 - it / max(1, dagger_iters))
+            stats = distiller.step(
+                collect_steps = dagger_rollout_steps, epochs = dagger_epochs, sample = False,
+                beta = beta, episode_level_beta = True, student_noise = cur_noise, return_loss_breakdown = True,
+            )
+            if (it % dagger_eval_every == 0) or (it == dagger_iters) or (it == 1):
+                run_eval(it, beta, stats)
+    finally:
+        train_envs.close()
+        if exists(mv_renderer):
+            mv_renderer.close()
+
+    best_final = None
+    if ckpt_path.exists():
+        student.load_state_dict(torch.load(ckpt_path, map_location = dev, weights_only = False)['student'])
+        best_final = evaluate_allegro_vision(
+            mj_model, obj_target_pos, student, dev,
+            reward_fn = reward_fn, teacher_actor = teacher_actor, teacher_obs_norm = teacher_obs_norm,
+            render_path = (out_path / f'allegro_{tag}.mp4') if save_video else None,
+            render_label = f'{label}{shape_tag} ({distiller.count // 1000}k)', render_accent = accent,
+        )
+
+    payload = write_summary(best_final = best_final)
+    if exists(best_final):
+        print(
+            f'[DONE {tag} s{seed}] steps={distiller.count:,} | student: {format_eval(best_final)} | '
+            f'teacher: ret {teacher_ev["ev_return"]:.1f} revs {teacher_ev["ev_revs"]:+.2f} surv {teacher_ev["ev_survival"]*100:.0f}% | t={payload["total_s"]:.1f}s',
+            flush = True,
+        )
+    return payload
+
 # unified training entrypoint
 
 def train(
     mode: str = 'cotrain',
-    out_dir: str = './results_allegro_se3',
+    shape: str | None = None,
+    out_dir: str | None = None,
     seed: int = 42,
-    total_env_steps: int = 1_400_000,
+    total_env_steps: int | None = None,
     num_envs: int = 64,
     obs_window: int = 3,
     action_window: int = 2,
     resume_ckpt: str | None = None,
     resume_refill_steps: int = 256,
+    fresh_wm: bool = False,
     # world model & imagination
     wm_width: int = 768,
     wm_depth: int = 3,
@@ -845,6 +1956,8 @@ def train(
     batch_size: int = 256,
     warmup_wm_updates: int = 220,
     wm_weight_decay: float = 2e-2,
+    wm_jacobian_reg_weight: float = 0.0,
+    wm_replay_ratio: float = 1.0,
     # PPO & co-trained PPO + PCGrad(WM-BPTT)
     ppo_rollout_steps: int = 128,
     ppo_lr: float = 2.0e-4,
@@ -857,13 +1970,15 @@ def train(
     cotrain_wm_updates: int = 16,
     cotrain_bptt_steps: int = 6,
     cotrain_bptt_lr: float = 2.0e-4,
+    cotrain_bptt_beta2: float = 0.999,
     cotrain_kl_weight: float = 0.25,
     cotrain_pcgrad: bool = True,
     cotrain_polish_return: float | None = 80.0,
-    cotrain_bptt_stop_frac: float | None = None,
+    cotrain_polish_revs: float | None = None,
+    cotrain_bptt_stop_frac: float | None = 0.62,
     polish_method: str = 'ppo',
-    polish_lr: float = 4.0e-5,
-    polish_std: float = 0.22,
+    polish_lr: float | None = None,
+    polish_std: float | None = None,
     # SuperMimic / alternating 80/20 baseline
     warmup_steps: int = 320,
     collect_steps: int = 64,
@@ -881,20 +1996,70 @@ def train(
     ppo_burst_lr: float = 1.5e-4,
     ppo_burst_init_std: float = 0.20,
     ppo_burst_min_std: float = 0.08,
+    # 3-camera VisionSimba student DAgger distillation (via x_ppo.DaggerDistiller)
+    distill_vision: bool = False,
+    teacher_ckpt: str | None = None,
+    blind_student: bool = False,
+    vis_window: int = 3,
+    vision_img_size: int = VISION_IMG_SIZE,
+    vision_share_params: bool = False,
+    vision_combine_views: str = 'concat',
+    dagger_iters: int = 40,
+    dagger_num_envs: int = 16,
+    dagger_lr: float = 3.0e-4,
+    dagger_aux_priv_weight: float = 0.5,
+    dagger_rep_align_weight: float = 0.25,
     # logging & rendering
     eval_every_steps: int = 40_000,
     save_video: bool = True,
     device: str | None = None,
+    **dagger_overrides,
 ):
-    assert mode in ('ppo', 'supermimic', 'supermimic_ppo', 'cotrain'), f'unknown mode: {mode}'
+    assert mode in ('ppo', 'supermimic', 'supermimic_ppo', 'cotrain', 'vision_dagger'), f'unknown mode: {mode}'
+
+    dagger_kwargs = dict(
+        seed = seed,
+        shape = shape,
+        obs_window = obs_window,
+        action_window = action_window,
+        vis_window = vis_window,
+        vision_img_size = vision_img_size,
+        vision_share_params = vision_share_params,
+        vision_combine_views = vision_combine_views,
+        blind_student = blind_student,
+        dagger_iters = dagger_iters,
+        dagger_num_envs = dagger_num_envs,
+        dagger_lr = dagger_lr,
+        dagger_aux_priv_weight = dagger_aux_priv_weight,
+        dagger_rep_align_weight = dagger_rep_align_weight,
+        save_video = save_video,
+        device = device,
+        **dagger_overrides,
+    )
+
+    if mode == 'vision_dagger' or (distill_vision and exists(teacher_ckpt)):
+        dagger_out = default_out_dir(shape, out_dir)
+        return train_vision_dagger(teacher_ckpt = resolve_teacher_ckpt(teacher_ckpt, dagger_out), out_dir = dagger_out, **dagger_kwargs)
+
+    resolved_shape = shape or 'cube'
+    assert resolved_shape in SHAPES, f'unknown shape: {resolved_shape} (expected one of {SHAPES})'
+    shape_tag = f' [{resolved_shape}]' if resolved_shape != 'cube' else ''
+
+    preset = SHAPE_PRESETS['sharp' if resolved_shape in SHARP_SHAPES else 'default']
+    total_env_steps = int(default(total_env_steps, preset['total_env_steps']))
+    cotrain_polish_revs = default(cotrain_polish_revs, preset['cotrain_polish_revs'])
+    polish_lr = float(default(polish_lr, preset['polish_lr']))
+    polish_std = float(default(polish_std, preset['polish_std']))
+    resolved_out_dir = default_out_dir(resolved_shape, out_dir)
+
     dev = select_device(device)
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    out_path = Path(out_dir)
+    out_path = Path(resolved_out_dir)
     out_path.mkdir(parents = True, exist_ok = True)
 
-    mj_model, obj_target_pos = build_allegro_cube_model(ensure_allegro_mjcf())
+    mj_model, obj_target_pos = build_allegro_cube_model(ensure_allegro_mjcf(), shape = resolved_shape)
     train_envs = AllegroCubeEnvs(mj_model, obj_target_pos, num_envs = num_envs, horizon = HORIZON, seed = seed)
 
     actor = AllegroHandActor(obs_window = obs_window, action_window = action_window).to(dev)
@@ -916,6 +2081,8 @@ def train(
             contact_loss_weight = 0.1,
             rollout_loss_decay = 0.94,
             state_noise_scale = 0.015,
+            jacobian_reg_weight = wm_jacobian_reg_weight,
+            jacobian_reg_margin = 1.5,
             state_normalizer = True,
         )
 
@@ -967,6 +2134,7 @@ def train(
     t0 = time.perf_counter()
     best_return = -float('inf')
     best_revs = -float('inf')
+    max_revs = -float('inf')
     last_live_video_step = -1
     ckpt_path = out_path / f'allegro_{mode}_best.pt'
     best_revs_ckpt_path = out_path / f'allegro_{mode}_best_revs.pt'
@@ -988,17 +2156,21 @@ def train(
             raise FileNotFoundError(f'resume_ckpt not found: {cand}')
 
     resumed = False
+    wm_is_fresh = True
     if exists(resume_path):
         rckpt = torch.load(resume_path, map_location = dev, weights_only = False)
         actor.load_state_dict(rckpt['actor'])
         ema_actor.ema_model.load_state_dict(rckpt['actor'] if mode in ('ppo', 'cotrain') else rckpt.get('ema_actor', rckpt['actor']))
         if 'obs_normalizer' in rckpt:
             supermimic.obs_normalizer.load_state_dict(rckpt['obs_normalizer'])
-        if 'world_model' in rckpt and mode != 'ppo':
+        if 'world_model' in rckpt and mode != 'ppo' and not fresh_wm:
             try:
                 world_model.load_state_dict(rckpt['world_model'])
+                wm_is_fresh = False
             except RuntimeError as e:
                 print(f'[RESUME WARN] world_model shape mismatch ({e}); keeping fresh ensemble.', flush = True)
+        elif fresh_wm and mode != 'ppo':
+            print(f'[RESUME] fresh_wm=True; keeping freshly initialized world model ensemble.', flush = True)
         if 'state_normalizer' in rckpt:
             try:
                 shared_state_norm.load_state_dict(rckpt['state_normalizer'])
@@ -1017,6 +2189,7 @@ def train(
         wm_loss = float(history[-1].get('wm_loss', 0.0)) if history else 0.0
         best_return = float(rckpt.get('best_return', max((h['ev_return'] for h in history), default = -float('inf'))))
         best_revs = float(rckpt.get('best_revs', max((h['ev_revs'] for h in history if h.get('ev_survival', 0.0) >= 0.70), default = -float('inf'))))
+        max_revs = max((h['ev_revs'] for h in history), default = -float('inf'))
         resumed_action_std = rckpt.get('po_action_std', None)
         if not exists(resumed_action_std) and history:
             for h in reversed(history):
@@ -1037,6 +2210,7 @@ def train(
     def save_ckpt(eval_actor: Module, path: Path = ckpt_path, extra: dict = dict()):
         payload_ckpt = dict(
             mode = mode,
+            shape = resolved_shape,
             seed = seed,
             total_steps = int(total_steps),
             elapsed_offset_s = round(elapsed_offset_s + (time.perf_counter() - t0), 2),
@@ -1060,7 +2234,7 @@ def train(
         save_ckpt(actor if mode in ('ppo', 'cotrain') else ema_actor.ema_model, ckpt_path)
 
     def maybe_eval(phase: str, eval_actor: Module, *, cycle: int = 1, force: bool = False, extra_stats: dict = dict()):
-        nonlocal next_eval_step, best_return, best_revs, last_live_video_step
+        nonlocal next_eval_step, best_return, best_revs, max_revs, last_live_video_step
         if not force and total_steps < next_eval_step:
             return None
         ev = evaluate_allegro(mj_model, obj_target_pos, eval_actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
@@ -1085,6 +2259,8 @@ def train(
             unc_part = f' unc {extra_stats["ep_unc"]:.4f}' if 'ep_unc' in extra_stats else ''
             extra_str = f' | imag_wz {extra_stats["imag_wz"]:+.2f}{unc_part}'
         print(f'[{mode} s{seed} | {phase:10s} c{cycle:2d}] steps {total_steps:7d} | {format_eval(ev)} | wm {wm_loss:.4f}{extra_str} | {elapsed:6.1f}s', flush = True)
+        if ev['ev_revs'] > max_revs:
+            max_revs = ev['ev_revs']
         if ev['ev_return'] > best_return:
             best_return = ev['ev_return']
             save_ckpt(eval_actor, ckpt_path, extra = dict(best = ev))
@@ -1100,7 +2276,7 @@ def train(
                 mj_model, obj_target_pos, eval_actor, supermimic.obs_normalizer, dev,
                 reward_fn = reward_fn,
                 render_path = out_path / f'allegro_{mode}_live.mp4',
-                render_label = f'{label} ({total_steps//1000}k)',
+                render_label = f'{label}{shape_tag} ({total_steps//1000}k)',
                 render_accent = accent,
             )
         if not force:
@@ -1147,7 +2323,7 @@ def train(
 
     def save_progress(eval_actor: Module, extra: dict = dict()):
         save_ckpt(eval_actor, last_ckpt_path, extra = extra)
-        save_run_plot(history, out_path / 'convergence.png', title = f'6-DoF SE(3) Allegro In-Hand Rotation — {mode} (seed {seed})')
+        save_run_plot(history, out_path / 'convergence.png', title = f'6-DoF SE(3) Allegro In-Hand Rotation{shape_tag} — {mode} (seed {seed})')
         (out_path / 'metrics.json').write_text(json.dumps(dict(
             mode = mode,
             seed = seed,
@@ -1205,27 +2381,28 @@ def train(
 
             wm_trainer = WorldModelTrainer(
                 world_model,
-                lr = cosine_interp(5e-4, 8e-5, progress),
+                lr = 5e-4 if wm_is_fresh else cosine_interp(5e-4, 8e-5, progress),
                 weight_decay = wm_weight_decay,
                 lr_end = 8e-5,
-                total_steps = (0 if resumed else warmup_wm_updates) + max(1, num_iters) * cotrain_wm_updates,
+                total_steps = (warmup_wm_updates if wm_is_fresh else 0) + max(1, num_iters) * cotrain_wm_updates,
             )
             bptt_lr_end = cotrain_bptt_lr * 0.20
             cotrain_kw = dict(
-                world_model_trainer = wm_trainer if resumed else None,
+                world_model_trainer = wm_trainer,
                 world_model_horizon = wm_horizon,
                 world_model_updates = cotrain_wm_updates,
                 world_model_batch_size = batch_size,
                 world_model_replay_fn = sample_wm_replay,
-                world_model_replay_ratio = 1.0,
+                world_model_replay_ratio = wm_replay_ratio,
                 bptt_updates = cotrain_bptt_steps,
                 bptt_horizon = imag_horizon,
                 bptt_batch_size = batch_size,
                 bptt_lr = cosine_interp(cotrain_bptt_lr, bptt_lr_end, progress),
                 bptt_lr_end = bptt_lr_end,
+                bptt_betas = (0.9, cotrain_bptt_beta2),
                 bptt_kl_weight = cotrain_kl_weight,
                 bptt_pcgrad = cotrain_pcgrad,
-                bptt_warmup_steps = 0 if resumed else max(0, cotrain_warmup_iters - 2),
+                bptt_warmup_steps = max(0, cotrain_warmup_iters - (1 if resumed else 2)),
                 bptt_seed_fn = sample_bptt_seed,
                 bptt_actor_loss_kwargs = dict(risk_aversion = 0.0),
                 on_rollout = lambda r: store_rollout_to_buffer(buffer, r),
@@ -1260,10 +2437,11 @@ def train(
         polish_step_trigger = int(cotrain_bptt_stop_frac * total_env_steps) if (is_cotrain and exists(cotrain_bptt_stop_frac) and 0.0 < cotrain_bptt_stop_frac < 1.0) else None
         for it in range(1, num_iters + 1):
             hit_spike = exists(cotrain_polish_return) and best_return >= cotrain_polish_return
-            hit_step = exists(polish_step_trigger) and total_steps >= polish_step_trigger
-            if is_cotrain and not polishing and (hit_spike or hit_step):
+            hit_revs = exists(cotrain_polish_revs) and max_revs >= cotrain_polish_revs
+            hit_step = exists(polish_step_trigger) and total_steps >= polish_step_trigger and (best_return >= 25.0 or max_revs >= 0.85)
+            if is_cotrain and not polishing and (hit_spike or hit_revs or hit_step):
                 polishing = True
-                if ckpt_path.exists():
+                if ckpt_path.exists() and best_return >= 25.0:
                     best_ck = torch.load(ckpt_path, map_location = dev, weights_only = False)
                     actor.load_state_dict(best_ck['actor'])
                     if 'critic' in best_ck:
@@ -1273,8 +2451,8 @@ def train(
                 po.on_rollout = None
                 po.sync_ema_critic = False
                 po.method = polish_method
-                po.eps_clip = 0.12
-                po.epochs = 3
+                po.eps_clip = 0.12 if hit_spike else 0.2
+                po.epochs = 3 if hit_spike else ppo_epochs
                 po.entropy_weight = 1e-4
                 rem_polish_iters = max(1, math.ceil((total_env_steps - total_steps) / (num_envs * ppo_rollout_steps)))
                 po.enter_phase(
@@ -1308,14 +2486,13 @@ def train(
                 supermimic.obs_normalizer.update(flat_s)
                 shared_state_norm.update(flat_s)
 
-            if is_cotrain and not polishing and not resumed and it == cotrain_warmup_iters:
+            if is_cotrain and not polishing and wm_is_fresh and it == cotrain_warmup_iters:
                 wm_loss = wm_trainer.fit(
                     buffer, warmup_wm_updates,
                     batch_size = batch_size, horizon = wm_horizon,
                     fields = ('state', 'action', 'next_state', 'contacts', 'terminal'),
                     sample_kwargs = dict(mixture = recent_mix, fallback_on_empty = True),
                 )
-                po.world_model_trainer = wm_trainer
                 print(f'[cotrain s{seed} | WM ({num_wm_members}x{wm_width}x{wm_depth}) warmup] steps={total_steps} | loss={wm_loss:.4f} | t={time.perf_counter()-t0:.1f}s', flush = True)
 
             stats = po.update(rollout)
@@ -1328,7 +2505,7 @@ def train(
                 critic_ev = round(stats.critic_ev, 4),
                 max_abs_log_ratio = round(stats.max_abs_log_ratio, 4),
             )
-            if is_cotrain and not polishing and cotrain_bptt_steps > 0 and (resumed or it >= cotrain_warmup_iters):
+            if is_cotrain and not polishing and cotrain_bptt_steps > 0 and it >= cotrain_warmup_iters:
                 extra['wm_cos'] = round(stats.bptt_cos, 3)
                 extra['wm_proj'] = round(stats.bptt_proj_frac, 2)
 
@@ -1640,14 +2817,15 @@ def train(
             mj_model, obj_target_pos, actor, supermimic.obs_normalizer, dev,
             reward_fn = reward_fn,
             render_path = (out_path / f'allegro_{mode}.mp4') if save_video else None,
-            render_label = f'{label} ({total_steps//1000}k)',
+            render_label = f'{label}{shape_tag} ({total_steps//1000}k)',
             render_accent = accent,
         )
 
-    save_run_plot(history, out_path / 'convergence.png', title = f'6-DoF SE(3) Allegro In-Hand Rotation — {mode} (seed {seed})')
+    save_run_plot(history, out_path / 'convergence.png', title = f'6-DoF SE(3) Allegro In-Hand Rotation{shape_tag} — {mode} (seed {seed})')
     total_elapsed = round(elapsed_offset_s + time.perf_counter() - t0, 2)
     payload = dict(
         mode = mode,
+        shape = resolved_shape,
         seed = seed,
         total_env_steps = int(total_steps),
         total_s = total_elapsed,
@@ -1657,6 +2835,15 @@ def train(
     )
     (out_path / 'metrics.json').write_text(json.dumps(payload, indent = 2))
     print(f'[DONE {mode} s{seed}] steps={total_steps} | best_ret={best_final["ev_return"]:.1f} | best_revs={best_final["ev_revs"]:+.2f} | surv={best_final["ev_survival"]*100:.0f}% | t={payload["total_s"]:.1f}s', flush = True)
+
+    if distill_vision:
+        best_teacher_path = ckpt_path if ckpt_path.exists() else last_ckpt_path
+        student_sub = out_path / ('blind_dagger' if blind_student else 'vision_dagger')
+        payload['vision_dagger'] = train_vision_dagger(
+            teacher_ckpt = best_teacher_path,
+            out_dir = student_sub,
+            **{**dagger_kwargs, 'shape': resolved_shape},
+        )
     return payload
 
 if __name__ == '__main__':

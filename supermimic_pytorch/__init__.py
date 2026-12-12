@@ -26,6 +26,12 @@ from supermimic_pytorch.supermimic import (
     EnsemblePredictions
 )
 
+from supermimic_pytorch.contact_aux import (
+    ContactAuxStats,
+    future_contact_bins,
+    AnticipatoryContactHead
+)
+
 from supermimic_pytorch.policy_opt import (
     PolicyOptimizer,
     PolicyAction,

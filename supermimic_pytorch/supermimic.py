@@ -795,6 +795,7 @@ class Critic(Module):
         mlp_klass = MLP if not normed_mlp else NormedMLP
 
         self.dim_in = dim_state + dim_goal + dim_sim_context
+        self.dim_hidden = last(dim_hiddens)
         self.net = mlp_klass(self.dim_in, *dim_hiddens, 1, activation = activation)
         self.state_normalizer = resolve_normalizer(state_normalizer, data_shape = dim_state)
         self.state_noise_scale = float(state_noise_scale)
@@ -839,19 +840,17 @@ class Critic(Module):
         gae = Critic.assoc_scan(gates, deltas)
         return gae + values
 
-    def forward(
+    def latent(
         self,
-        state: State,                       # (b d) or (b t d)
-        goal = None,                        # (b g) or (b t g)
-        sim_context = None,                 # (b c)
-        returns = None,                     # (b n) -> loss
-        mask = None,                        # (b n)
+        state: State,
+        goal = None,
+        sim_context = None,
         *,
-        update_normalizer: bool | None = None,
+        update_normalizer: bool = False,
         state_noise_scale: float | None = None
-    ):
+    ) -> Tensor:
         if exists(self.state_normalizer):
-            state = self.state_normalizer(state, update = default(update_normalizer, self.training and exists(returns)))
+            state = self.state_normalizer(state, update = update_normalizer)
 
         state = flatten_state(state)
 
@@ -868,7 +867,31 @@ class Critic(Module):
         x = safe_cat((state, align(goal), align(sim_context)), dim = -1)
         assert_shape(x, '... d', d = self.dim_in)
 
-        values = rearrange(self.net(x), '... 1 -> ...')
+        for layer in self.net.layers[:-1]:
+            x = layer(x)
+
+        return x
+
+    def forward(
+        self,
+        state: State,                       # (b d) or (b t d)
+        goal = None,                        # (b g) or (b t g)
+        sim_context = None,                 # (b c)
+        returns = None,                     # (b n) -> loss
+        mask = None,                        # (b n)
+        *,
+        update_normalizer: bool | None = None,
+        state_noise_scale: float | None = None
+    ):
+        hidden = self.latent(
+            state,
+            goal = goal,
+            sim_context = sim_context,
+            update_normalizer = default(update_normalizer, self.training and exists(returns)),
+            state_noise_scale = state_noise_scale
+        )
+
+        values = rearrange(self.net.layers[-1](hidden), '... 1 -> ...')
 
         if not exists(returns):
             return values
