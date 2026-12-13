@@ -113,20 +113,48 @@ ACTION_SCALE = 0.55
 SHAPES = ('cube', 'tri_prism', 'tetrahedron', 'octahedron', 'dodecahedron', 'icosahedron')
 SHARP_SHAPES = ('tri_prism', 'tetrahedron')
 
-# Sharp-vertex shapes (r_out / r_in >= 2.0) use full H=8 WM-BPTT to cross the initial
-# exploration moat, then hand off to Phase-2 PPO grounding as soon as spin breaks out
-# (>= 0.90 mean revs) before sharp-corner WM contact bias suppresses survival.
+# Sharp-vertex shapes (r_out / r_in >= 2.0) use H=6 WM-BPTT to cross the initial exploration
+# moat, then ground on exact-reward PPO once spin breaks out. `tetrahedron` (r_out / r_in = 3.0)
+# adds an AR(0.85) WM warmup and Phase-1 breakout homotopy (eval & Phase-2 PPO stay exact).
+DEFAULT_PRESET = dict(
+    total_env_steps = 1_400_000,
+    wm_horizon = 8,
+    imag_horizon = 8,
+    epistemic_penalty_weight = 1.0,
+    ppo_init_std = 0.30,
+    cotrain_max_action_std = 0.35,
+    cotrain_kl_weight = 0.25,
+    cotrain_ar_warmup_steps = 0,
+    cotrain_breakout_homotopy = False,
+    cotrain_polish_revs = None,
+    polish_lr = 4.0e-5,
+    polish_std = 0.22,
+)
+
 SHAPE_PRESETS = dict(
-    default = dict(
-        total_env_steps = 1_400_000,
-        cotrain_polish_revs = None,
-        polish_lr = 4.0e-5,
-        polish_std = 0.22,
-    ),
+    default = DEFAULT_PRESET,
     sharp = dict(
-        total_env_steps = 2_400_000,
+        DEFAULT_PRESET,
+        total_env_steps = 2_800_000,
+        wm_horizon = 6,
+        imag_horizon = 6,
         cotrain_polish_revs = 0.90,
         polish_lr = 1.1e-4,
+        polish_std = 0.28,
+    ),
+    tetrahedron = dict(
+        DEFAULT_PRESET,
+        total_env_steps = 2_800_000,
+        wm_horizon = 6,
+        imag_horizon = 6,
+        epistemic_penalty_weight = 0.50,
+        ppo_init_std = 0.35,
+        cotrain_max_action_std = 0.45,
+        cotrain_kl_weight = 0.20,
+        cotrain_ar_warmup_steps = 384,
+        cotrain_breakout_homotopy = True,
+        cotrain_polish_revs = 0.85,
+        polish_lr = 1.5e-4,
         polish_std = 0.28,
     ),
 )
@@ -359,9 +387,6 @@ def make_polyhedron(shape: str) -> tuple[np.ndarray, list[list[int]], float]:
         return verts, faces, 0.15
 
     if shape == 'tetrahedron':
-        # NOTE: currently unsolved from scratch (open exploration challenge; physically rotatable —
-        # a trained tri_prism policy transfers zero-shot at +1.62 revs / 98% survival, but from-scratch
-        # cotrain stalls in the static wedge local optimum).
         r_base = 0.059
         h = math.sqrt(2.0 / 3.0) * math.sqrt(3.0) * r_base
         angles = [math.pi / 2.0 + 2.0 * math.pi * k / 3.0 for k in range(3)]
@@ -835,9 +860,10 @@ def cube_drop_termination(
     return (1.0 - (1.0 - p_far) * (1.0 - p_low)).clamp(0.0, 1.0)
 
 class InHandRotateReward(Module):
-    def __init__(self, obj_target_z: float = 0.055):
+    def __init__(self, obj_target_z: float = 0.055, *, breakout: bool = False):
         super().__init__()
         self.obj_target_z = float(obj_target_z)
+        self.breakout = bool(breakout)
 
     def forward(
         self,
@@ -857,38 +883,43 @@ class InHandRotateReward(Module):
 
         dist_sq = obj_pos_rel.square().sum(dim = -1)
         dist = dist_sq.clamp(min = 1e-10).sqrt()
-        drift_excess = F.relu(dist - 0.022).clamp(max = 0.07)
-        obj_z = obj_pos_rel[..., 2] + self.obj_target_z
-        z_cent = min(0.028, self.obj_target_z - 0.026)
-        centered = torch.exp(-dist_sq / (0.035 ** 2)) * torch.sigmoid((obj_z - z_cent) * 120.0)
         p_drop = cube_drop_termination(next_states, obj_target_z = self.obj_target_z)
 
-        # Globally concave Z-rotation reward (linear below +5 rad/s, smoothly capped above, NO state multiplier):
-        # by Jensen's inequality, any zero-net-rotation wiggle yields <= 0 rotation reward, while w_cap=5.0 avoids
-        # penalizing natural +-4 rad/s contact chatter. Smooth palm-centering barrier gives BPTT a restoring
-        # gradient before the cube slips off the edge (0 inside 22mm, -0.50 at 45mm, -1.76 at 65mm).
+        # Globally concave Z-rotation reward + smooth palm-centering & drop barrier.
+        # Phase-1 `breakout` mode (wide-base sharp polyhedra only; never used in eval or
+        # Phase-2 PPO) removes the static-hold bribe & roll/pitch penalty and amplifies Z-spin.
         w_cap = 5.0
-        r_rot = 1.5 * (w_cap - F.softplus(w_cap - obj_wz, beta = 2.0))
+        b = self.breakout
+        rot_w, dist_w, drift_r, drift_w, lv_w = (4.5, 6.0, 0.032, 300.0, 0.04) if b else (1.5, 12.0, 0.022, 950.0, 0.12)
+        q_w, dq_w, act_w, da_w = (0.02, 0.001, 0.008, 0.02) if b else (0.05, 0.003, 0.015, 0.04)
+
+        drift_excess = F.relu(dist - drift_r).clamp(max = 0.07)
+        r_rot = rot_w * (w_cap - F.softplus(w_cap - obj_wz, beta = 2.0))
         r_hold = (
-            0.30 * centered
-            - 12.0 * dist_sq
-            - 950.0 * drift_excess.square()
-            - 0.12 * obj_linvel.square().sum(dim = -1).clamp(max = 4.0)
-            - 0.015 * obj_angvel[..., :2].square().sum(dim = -1).clamp(max = 16.0)
+            - dist_w * dist_sq
+            - drift_w * drift_excess.square()
+            - lv_w * obj_linvel.square().sum(dim = -1).clamp(max = 4.0)
             - 24.0 * p_drop
         )
-        r_reg = -0.05 * q_rel.square().mean(dim = -1) - 0.003 * dq.square().mean(dim = -1)
+
+        if not b:
+            obj_z = obj_pos_rel[..., 2] + self.obj_target_z
+            z_cent = min(0.028, self.obj_target_z - 0.026)
+            centered = torch.exp(-dist_sq / (0.035 ** 2)) * torch.sigmoid((obj_z - z_cent) * 120.0)
+            r_hold = r_hold + 0.30 * centered - 0.015 * obj_angvel[..., :2].square().sum(dim = -1).clamp(max = 16.0)
+
+        r_reg = -q_w * q_rel.square().mean(dim = -1) - dq_w * dq.square().mean(dim = -1)
 
         if exists(actions):
-            r_reg = r_reg - 0.015 * actions.square().mean(dim = -1)
+            r_reg = r_reg - act_w * actions.square().mean(dim = -1)
             if actions.ndim == 3:
                 pad_prev = past_actions[:, -1:] if (exists(past_actions) and past_actions.shape[1] >= 1) else actions[:, :1]
                 a_seq = torch.cat((pad_prev, actions), dim = 1)
                 da = a_seq[:, 1:] - a_seq[:, :-1]
-                r_reg = r_reg - 0.04 * da.square().mean(dim = -1)
+                r_reg = r_reg - da_w * da.square().mean(dim = -1)
             elif exists(past_actions) and past_actions.ndim == 3 and past_actions.shape[1] >= 1:
                 da = actions - past_actions[:, -1]
-                r_reg = r_reg - 0.04 * da.square().mean(dim = -1)
+                r_reg = r_reg - da_w * da.square().mean(dim = -1)
 
         return (r_rot + r_hold + r_reg) * 0.25
 
@@ -1885,8 +1916,6 @@ def train_vision_dagger(
             diag += f' pos {ev["ev_priv_pos_mm"]:4.1f}mm wz_e {ev["ev_priv_wz_err"]:.2f}'
         print(f'[{tag} s{seed} | it {it:2d}/{dagger_iters:2d} b={beta:.2f}] steps {distiller.count:7d} | {format_eval(ev)}{diag} | loss {entry["train_loss"]:.4f} | {elapsed:6.1f}s', flush = True)
 
-        if ev['ev_revs'] > max_revs:
-            max_revs = ev['ev_revs']
         if ev['ev_return'] > best_return:
             best_return = ev['ev_return']
             save_student_ckpt(eval_model, ckpt_path, extra = dict(best = ev))
@@ -1932,6 +1961,36 @@ def train_vision_dagger(
         )
     return payload
 
+def collect_ar_warmup(
+    envs: AllegroCubeEnvs,
+    buffer: StreamReplayBuffer,
+    num_steps: int,
+    *,
+    seed: int,
+    rho: float = 0.85,
+    scale: float = 0.50,
+) -> int:
+    """Temporally correlated AR(1) exploration warmup to populate rich contact transitions for the WM."""
+    ar = np.zeros((envs.num_envs, NUM_JOINTS), dtype = np.float32)
+    rng = np.random.default_rng(seed + 1234)
+    is_real = np.ones(envs.num_envs, dtype = bool)
+    noise_std = math.sqrt(1.0 - rho ** 2)
+
+    for _ in range(num_steps):
+        s = envs.states.copy()
+        ar = rho * ar + noise_std * rng.normal(0.0, 1.0, ar.shape).astype(np.float32)
+        a = np.clip(ar * scale, -1.0, 1.0).astype(np.float32)
+        _, ns, nc, term, trunc, _, _ = envs.step(a, auto_reset = True)
+        done = term | trunc
+        buffer.store_steps(
+            state = s, action = a, next_state = ns, contacts = nc,
+            terminal = term.astype(np.float32), is_real = is_real, end_episodes = done,
+        )
+        ar[done] = 0.0
+
+    envs.reset_all()
+    return num_steps * envs.num_envs
+
 # unified training entrypoint
 
 def train(
@@ -1950,9 +2009,9 @@ def train(
     wm_width: int = 768,
     wm_depth: int = 3,
     num_wm_members: int = 3,
-    epistemic_penalty_weight: float = 1.0,
-    wm_horizon: int = 8,
-    imag_horizon: int = 8,
+    epistemic_penalty_weight: float | None = None,
+    wm_horizon: int | None = None,
+    imag_horizon: int | None = None,
     batch_size: int = 256,
     warmup_wm_updates: int = 220,
     wm_weight_decay: float = 2e-2,
@@ -1962,16 +2021,19 @@ def train(
     ppo_rollout_steps: int = 128,
     ppo_lr: float = 2.0e-4,
     ppo_critic_lr: float = 5e-4,
-    ppo_init_std: float = 0.30,
+    ppo_init_std: float | None = None,
+    cotrain_max_action_std: float | None = None,
     ppo_epochs: int = 4,
     ppo_minibatch_size: int = 512,
     ppo_entropy_weight: float = 1e-3,
     cotrain_warmup_iters: int = 3,
+    cotrain_ar_warmup_steps: int | None = None,
+    cotrain_breakout_homotopy: bool | None = None,
     cotrain_wm_updates: int = 16,
     cotrain_bptt_steps: int = 6,
     cotrain_bptt_lr: float = 2.0e-4,
     cotrain_bptt_beta2: float = 0.999,
-    cotrain_kl_weight: float = 0.25,
+    cotrain_kl_weight: float | None = None,
     cotrain_pcgrad: bool = True,
     cotrain_polish_return: float | None = 80.0,
     cotrain_polish_revs: float | None = None,
@@ -2045,11 +2107,20 @@ def train(
     assert resolved_shape in SHAPES, f'unknown shape: {resolved_shape} (expected one of {SHAPES})'
     shape_tag = f' [{resolved_shape}]' if resolved_shape != 'cube' else ''
 
-    preset = SHAPE_PRESETS['sharp' if resolved_shape in SHARP_SHAPES else 'default']
+    preset = SHAPE_PRESETS.get(resolved_shape, SHAPE_PRESETS['sharp' if resolved_shape in SHARP_SHAPES else 'default'])
     total_env_steps = int(default(total_env_steps, preset['total_env_steps']))
+    wm_horizon = int(default(wm_horizon, preset['wm_horizon']))
+    imag_horizon = int(default(imag_horizon, preset['imag_horizon']))
+    epistemic_penalty_weight = float(default(epistemic_penalty_weight, preset['epistemic_penalty_weight']))
+    ppo_init_std = float(default(ppo_init_std, preset['ppo_init_std']))
+    cotrain_max_action_std = float(default(cotrain_max_action_std, preset['cotrain_max_action_std']))
+    cotrain_kl_weight = float(default(cotrain_kl_weight, preset['cotrain_kl_weight']))
+    cotrain_ar_warmup_steps = int(default(cotrain_ar_warmup_steps, preset['cotrain_ar_warmup_steps']))
+    cotrain_breakout_homotopy = bool(default(cotrain_breakout_homotopy, preset['cotrain_breakout_homotopy']))
     cotrain_polish_revs = default(cotrain_polish_revs, preset['cotrain_polish_revs'])
     polish_lr = float(default(polish_lr, preset['polish_lr']))
     polish_std = float(default(polish_std, preset['polish_std']))
+    use_breakout_homotopy = (mode == 'cotrain') and cotrain_breakout_homotopy
     resolved_out_dir = default_out_dir(resolved_shape, out_dir)
 
     dev = select_device(device)
@@ -2105,7 +2176,8 @@ def train(
         state_noise_scale = 0.02 if mode in ('supermimic_ppo', 'cotrain') else 0.0,
     ).to(dev)
 
-    reward_fn = InHandRotateReward(obj_target_z = float(obj_target_pos[2])).to(dev)
+    eval_reward_fn = InHandRotateReward(obj_target_z = float(obj_target_pos[2])).to(dev)
+    reward_fn = InHandRotateReward(obj_target_z = float(obj_target_pos[2]), breakout = use_breakout_homotopy).to(dev)
     term_fn = lambda s, ref = None: cube_drop_termination(s, ref, obj_target_z = float(obj_target_pos[2]))
 
     supermimic = SuperMimic(
@@ -2134,8 +2206,9 @@ def train(
     t0 = time.perf_counter()
     best_return = -float('inf')
     best_revs = -float('inf')
-    max_revs = -float('inf')
+    last_video_revs = -float('inf')
     last_live_video_step = -1
+    polishing = False
     ckpt_path = out_path / f'allegro_{mode}_best.pt'
     best_revs_ckpt_path = out_path / f'allegro_{mode}_best_revs.pt'
     last_ckpt_path = out_path / f'allegro_{mode}_last.pt'
@@ -2189,7 +2262,10 @@ def train(
         wm_loss = float(history[-1].get('wm_loss', 0.0)) if history else 0.0
         best_return = float(rckpt.get('best_return', max((h['ev_return'] for h in history), default = -float('inf'))))
         best_revs = float(rckpt.get('best_revs', max((h['ev_revs'] for h in history if h.get('ev_survival', 0.0) >= 0.70), default = -float('inf'))))
-        max_revs = max((h['ev_revs'] for h in history), default = -float('inf'))
+        last_video_revs = best_revs
+        polishing = bool(rckpt.get('polishing', False))
+        if polishing:
+            reward_fn.breakout = False
         resumed_action_std = rckpt.get('po_action_std', None)
         if not exists(resumed_action_std) and history:
             for h in reversed(history):
@@ -2217,6 +2293,7 @@ def train(
             cycle = int(cycle),
             best_return = float(best_return),
             best_revs = float(best_revs),
+            polishing = bool(polishing),
             actor = eval_actor.state_dict(),
             ema_actor = ema_actor.ema_model.state_dict(),
             obs_normalizer = supermimic.obs_normalizer.state_dict(),
@@ -2234,10 +2311,10 @@ def train(
         save_ckpt(actor if mode in ('ppo', 'cotrain') else ema_actor.ema_model, ckpt_path)
 
     def maybe_eval(phase: str, eval_actor: Module, *, cycle: int = 1, force: bool = False, extra_stats: dict = dict()):
-        nonlocal next_eval_step, best_return, best_revs, max_revs, last_live_video_step
+        nonlocal next_eval_step, best_return, best_revs, last_video_revs, last_live_video_step
         if not force and total_steps < next_eval_step:
             return None
-        ev = evaluate_allegro(mj_model, obj_target_pos, eval_actor, supermimic.obs_normalizer, dev, reward_fn = reward_fn)
+        ev = evaluate_allegro(mj_model, obj_target_pos, eval_actor, supermimic.obs_normalizer, dev, reward_fn = eval_reward_fn)
         elapsed = elapsed_offset_s + (time.perf_counter() - t0)
         entry = dict(
             mode = mode,
@@ -2259,22 +2336,23 @@ def train(
             unc_part = f' unc {extra_stats["ep_unc"]:.4f}' if 'ep_unc' in extra_stats else ''
             extra_str = f' | imag_wz {extra_stats["imag_wz"]:+.2f}{unc_part}'
         print(f'[{mode} s{seed} | {phase:10s} c{cycle:2d}] steps {total_steps:7d} | {format_eval(ev)} | wm {wm_loss:.4f}{extra_str} | {elapsed:6.1f}s', flush = True)
-        if ev['ev_revs'] > max_revs:
-            max_revs = ev['ev_revs']
         if ev['ev_return'] > best_return:
             best_return = ev['ev_return']
             save_ckpt(eval_actor, ckpt_path, extra = dict(best = ev))
-        new_rev_high = (ev['ev_survival'] >= 0.70 and ev['ev_revs'] > best_revs + 0.05)
+        improved_revs = (ev['ev_survival'] >= 0.70 and ev['ev_revs'] > best_revs)
+        new_rev_video = (ev['ev_survival'] >= 0.70 and ev['ev_revs'] > last_video_revs + 0.05)
         periodic_snap = (total_steps > 0 and (last_live_video_step < 0 or total_steps - last_live_video_step >= 250_000))
-        if new_rev_high:
+        if improved_revs:
             best_revs = ev['ev_revs']
             save_ckpt(eval_actor, best_revs_ckpt_path, extra = dict(best_revs_ev = ev))
-        if save_video and total_steps > 0 and (new_rev_high or periodic_snap):
+        if save_video and total_steps > 0 and (new_rev_video or periodic_snap):
             last_live_video_step = total_steps
+            if new_rev_video:
+                last_video_revs = ev['ev_revs']
             label, accent = MODE_META[mode]
             evaluate_allegro(
                 mj_model, obj_target_pos, eval_actor, supermimic.obs_normalizer, dev,
-                reward_fn = reward_fn,
+                reward_fn = eval_reward_fn,
                 render_path = out_path / f'allegro_{mode}_live.mp4',
                 render_label = f'{label}{shape_tag} ({total_steps//1000}k)',
                 render_accent = accent,
@@ -2341,14 +2419,12 @@ def train(
         buffer = None
         recent_mix = [(0.60, dict(max_age = 60_000)), (0.40, dict())]
 
-        remaining_steps = max(0, total_env_steps - total_steps)
-        num_iters = math.ceil(remaining_steps / (num_envs * ppo_rollout_steps)) if remaining_steps > 0 else 0
-        progress = total_steps / max(1, total_env_steps)
-        ppo_lr_end = ppo_lr * (0.15 if is_cotrain else 0.10)
-        start_ppo_lr = cosine_interp(ppo_lr, ppo_lr_end, progress)
-        start_ppo_std = float(resumed_action_std) if (resumed and exists(resumed_action_std)) else ppo_init_std
+        if not resumed:
+            supermimic.obs_normalizer.init_stats(as_tensor(train_envs.states, device = dev))
+            shared_state_norm.init_stats(as_tensor(train_envs.states, device = dev))
 
-        if is_cotrain:
+        ar_warmed = False
+        if is_cotrain and not polishing:
             buffer = StreamReplayBuffer(
                 num_streams = num_envs,
                 capacity = min(500_000, max(250_000, total_env_steps)),
@@ -2361,6 +2437,38 @@ def train(
                     is_real = ('bool', (), False),
                 ),
             )
+            if not resumed and cotrain_ar_warmup_steps > 0:
+                total_steps += collect_ar_warmup(train_envs, buffer, cotrain_ar_warmup_steps, seed = seed)
+                samp = buffer.sample(min(8192, total_steps), fields = ('state',), device = dev)['state']
+                supermimic.obs_normalizer.update(samp)
+                shared_state_norm.update(samp)
+                ar_warmed = True
+
+        remaining_steps = max(0, total_env_steps - total_steps)
+        num_iters = math.ceil(remaining_steps / (num_envs * ppo_rollout_steps)) if remaining_steps > 0 else 0
+        # Run Phase-1 breakout cosine LR over the Phase-1 half-budget; Phase 2 resets via enter_phase.
+        phase1_budget = int(total_env_steps * 0.50)
+        phase1_lr_iters = (
+            max(1, min(num_iters, math.ceil(max(0, phase1_budget - total_steps) / (num_envs * ppo_rollout_steps))))
+            if (use_breakout_homotopy and not polishing) else max(1, num_iters)
+        )
+        progress = total_steps / max(1, total_env_steps) if resumed else 0.0
+        ppo_lr_end = ppo_lr * (0.15 if is_cotrain else 0.10)
+        start_ppo_lr = cosine_interp(polish_lr, polish_lr * 0.20, progress) if polishing else cosine_interp(ppo_lr, ppo_lr_end, progress)
+        start_ppo_std = float(resumed_action_std) if (resumed and exists(resumed_action_std)) else (polish_std if polishing else ppo_init_std)
+
+        def fit_warmup_wm(tag: str = 'warmup'):
+            nonlocal wm_loss, wm_is_fresh
+            wm_loss = wm_trainer.fit(
+                buffer, warmup_wm_updates,
+                batch_size = batch_size, horizon = wm_horizon,
+                fields = ('state', 'action', 'next_state', 'contacts', 'terminal'),
+                sample_kwargs = dict(mixture = recent_mix, fallback_on_empty = True),
+            )
+            wm_is_fresh = False
+            print(f'[cotrain s{seed} | WM ({num_wm_members}x{wm_width}x{wm_depth}) {tag}] steps={total_steps} | loss={wm_loss:.4f} | t={time.perf_counter()-t0:.1f}s', flush = True)
+
+        if is_cotrain and not polishing:
             real_only = dict(is_real = True)
             seed_horizon = max(obs_window, action_window + 1)
 
@@ -2384,8 +2492,11 @@ def train(
                 lr = 5e-4 if wm_is_fresh else cosine_interp(5e-4, 8e-5, progress),
                 weight_decay = wm_weight_decay,
                 lr_end = 8e-5,
-                total_steps = (warmup_wm_updates if wm_is_fresh else 0) + max(1, num_iters) * cotrain_wm_updates,
+                total_steps = (warmup_wm_updates if wm_is_fresh else 0) + phase1_lr_iters * cotrain_wm_updates,
             )
+            if ar_warmed and wm_is_fresh:
+                fit_warmup_wm('AR warmup')
+
             bptt_lr_end = cotrain_bptt_lr * 0.20
             cotrain_kw = dict(
                 world_model_trainer = wm_trainer,
@@ -2402,50 +2513,56 @@ def train(
                 bptt_betas = (0.9, cotrain_bptt_beta2),
                 bptt_kl_weight = cotrain_kl_weight,
                 bptt_pcgrad = cotrain_pcgrad,
-                bptt_warmup_steps = max(0, cotrain_warmup_iters - (1 if resumed else 2)),
+                bptt_warmup_steps = 0 if ar_warmed else max(0, cotrain_warmup_iters - (1 if resumed else 2)),
                 bptt_seed_fn = sample_bptt_seed,
                 bptt_actor_loss_kwargs = dict(risk_aversion = 0.0),
                 on_rollout = lambda r: store_rollout_to_buffer(buffer, r),
             )
 
-        if not resumed:
-            supermimic.obs_normalizer.init_stats(as_tensor(train_envs.states, device = dev))
-            shared_state_norm.init_stats(as_tensor(train_envs.states, device = dev))
-            maybe_eval(mode, actor, force = True)
-            next_eval_step = eval_every_steps
-
         po = supermimic.policy_optimizer(
-            method = 'ppo',
+            method = polish_method if polishing else 'ppo',
             lr = start_ppo_lr,
-            lr_end = ppo_lr_end,
-            total_steps = max(1, num_iters),
+            lr_end = (polish_lr * 0.20) if polishing else ppo_lr_end,
+            total_steps = phase1_lr_iters,
             critic_lr = ppo_critic_lr,
             init_action_std = start_ppo_std,
             min_action_std = 0.04 if is_cotrain else 0.03,
-            max_action_std = 0.35 if is_cotrain else 0.60,
+            max_action_std = cotrain_max_action_std if is_cotrain else 0.60,
             action_clip = (-1.0, 1.0),
             per_action_dim = True,
-            entropy_weight = ppo_entropy_weight,
+            entropy_weight = 1e-4 if polishing else ppo_entropy_weight,
             epochs = ppo_epochs,
             minibatch_size = ppo_minibatch_size,
-            sync_ema_critic = is_cotrain,
+            sync_ema_critic = is_cotrain and not polishing,
             **cotrain_kw,
         )
 
+        if not resumed:
+            maybe_eval(mode, actor, force = True)
+            next_eval_step = ((total_steps // eval_every_steps) + 1) * eval_every_steps
+
         last_po_std = start_ppo_std
-        polishing = False
+        norm_update_stop_steps = min(total_env_steps * 0.25, 350_000) if use_breakout_homotopy else (total_env_steps * 0.25)
         polish_step_trigger = int(cotrain_bptt_stop_frac * total_env_steps) if (is_cotrain and exists(cotrain_bptt_stop_frac) and 0.0 < cotrain_bptt_stop_frac < 1.0) else None
         for it in range(1, num_iters + 1):
             hit_spike = exists(cotrain_polish_return) and best_return >= cotrain_polish_return
-            hit_revs = exists(cotrain_polish_revs) and max_revs >= cotrain_polish_revs
-            hit_step = exists(polish_step_trigger) and total_steps >= polish_step_trigger and (best_return >= 25.0 or max_revs >= 0.85)
+            hit_revs = exists(cotrain_polish_revs) and best_revs >= cotrain_polish_revs
+            hit_step = exists(polish_step_trigger) and total_steps >= polish_step_trigger and (best_return >= 25.0 or best_revs >= 0.75)
             if is_cotrain and not polishing and (hit_spike or hit_revs or hit_step):
                 polishing = True
-                if ckpt_path.exists() and best_return >= 25.0:
-                    best_ck = torch.load(ckpt_path, map_location = dev, weights_only = False)
+                restore_path = None
+                if (not hit_spike) and best_revs_ckpt_path.exists() and (hit_revs or best_return < 25.0):
+                    restore_path = best_revs_ckpt_path
+                elif ckpt_path.exists() and best_return >= 25.0:
+                    restore_path = ckpt_path
+                if exists(restore_path):
+                    best_ck = torch.load(restore_path, map_location = dev, weights_only = False)
                     actor.load_state_dict(best_ck['actor'])
-                    if 'critic' in best_ck:
+                    if 'critic' in best_ck and not use_breakout_homotopy:
                         critic.load_state_dict(best_ck['critic'])
+
+                # Ground Phase-2 polish on the exact unmodified InHandRotateReward.
+                reward_fn.breakout = False
                 po.bptt_updates = 0
                 po.world_model_trainer = None
                 po.on_rollout = None
@@ -2461,39 +2578,43 @@ def train(
                     total_steps = rem_polish_iters,
                     action_std = polish_std,
                     reset_actor_optimizer = True,
-                    reset_critic_optimizer = False,
+                    reset_critic_optimizer = use_breakout_homotopy,
                 )
                 train_envs.reset_all()
-                po.warmup_critic(get_state, step_env, ppo_rollout_steps, num_rollouts = 3, min_rollouts = 2, target_ev = 0.88, verbose = False)
-                print(f'[cotrain s{seed} | -> {polish_method.upper()} polish] steps={total_steps:,} | best_ret={best_return:.1f} | lr={polish_lr:.1e} std={polish_std:.2f}', flush = True)
+                po.warmup_critic(
+                    get_state, step_env, ppo_rollout_steps,
+                    num_rollouts = 5 if use_breakout_homotopy else 3,
+                    min_rollouts = 3 if use_breakout_homotopy else 2,
+                    target_ev = 0.88,
+                    verbose = False,
+                )
+                print(
+                    f'[cotrain s{seed} | -> {polish_method.upper()} polish] steps={total_steps:,} | '
+                    f'best_ret={best_return:.1f} best_revs={best_revs:+.2f} | lr={polish_lr:.1e} std={polish_std:.2f}',
+                    flush = True,
+                )
                 maybe_eval(polish_method, actor, force = True)
 
             rollout = po.collect(get_state, step_env, ppo_rollout_steps)
 
-            if it == 1 and not resumed:
+            if it == 1 and not resumed and not ar_warmed:
                 flat_s = rearrange(rollout.states, 'b t d -> (b t) d')
                 supermimic.obs_normalizer.update(flat_s)
                 shared_state_norm.update(flat_s)
                 stats = po.update(rollout, critic_only = True)
-                if is_cotrain:
+                if is_cotrain and not polishing:
                     po.sync_target_critic()
                 extra = dict(action_std = round(stats.action_std, 4), critic_ev = round(stats.critic_ev, 4), max_abs_log_ratio = round(stats.max_abs_log_ratio, 4))
-                maybe_eval(mode, actor, force = (it == num_iters), extra_stats = extra)
+                maybe_eval(polish_method if polishing else mode, actor, force = (it == num_iters), extra_stats = extra)
                 continue
 
-            if total_steps <= total_env_steps * 0.25:
+            if total_steps <= norm_update_stop_steps:
                 flat_s = rearrange(rollout.states, 'b t d -> (b t) d')
                 supermimic.obs_normalizer.update(flat_s)
                 shared_state_norm.update(flat_s)
 
             if is_cotrain and not polishing and wm_is_fresh and it == cotrain_warmup_iters:
-                wm_loss = wm_trainer.fit(
-                    buffer, warmup_wm_updates,
-                    batch_size = batch_size, horizon = wm_horizon,
-                    fields = ('state', 'action', 'next_state', 'contacts', 'terminal'),
-                    sample_kwargs = dict(mixture = recent_mix, fallback_on_empty = True),
-                )
-                print(f'[cotrain s{seed} | WM ({num_wm_members}x{wm_width}x{wm_depth}) warmup] steps={total_steps} | loss={wm_loss:.4f} | t={time.perf_counter()-t0:.1f}s', flush = True)
+                fit_warmup_wm()
 
             stats = po.update(rollout)
             if stats.wm_loss > 0.0:
@@ -2505,7 +2626,7 @@ def train(
                 critic_ev = round(stats.critic_ev, 4),
                 max_abs_log_ratio = round(stats.max_abs_log_ratio, 4),
             )
-            if is_cotrain and not polishing and cotrain_bptt_steps > 0 and it >= cotrain_warmup_iters:
+            if is_cotrain and not polishing and cotrain_bptt_steps > 0 and (ar_warmed or it >= cotrain_warmup_iters):
                 extra['wm_cos'] = round(stats.bptt_cos, 3)
                 extra['wm_proj'] = round(stats.bptt_proj_frac, 2)
 
@@ -2815,7 +2936,7 @@ def train(
         label, accent = MODE_META[mode]
         best_final = evaluate_allegro(
             mj_model, obj_target_pos, actor, supermimic.obs_normalizer, dev,
-            reward_fn = reward_fn,
+            reward_fn = eval_reward_fn,
             render_path = (out_path / f'allegro_{mode}.mp4') if save_video else None,
             render_label = f'{label}{shape_tag} ({total_steps//1000}k)',
             render_accent = accent,

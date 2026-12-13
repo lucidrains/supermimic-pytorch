@@ -151,44 +151,21 @@ $ uv run train_microduck_dodge.py --use_contact_aux
 
 ### Wonik Allegro
 
-[Wonik Allegro](https://github.com/google-deepmind/mujoco_menagerie/tree/main/wonik_allegro) full 6-DoF SE(3) in-hand cube rotation from scratch - co-trains PPO with PCGrad-projected world-model BPTT (`bptt_updates = 6`, `bptt_pcgrad = True`) through the initial jump, then switches to pure PPO polish; reaches `ret 152.7` / `+3.87` mean revs (peak `+4.02`) at `100%` survival vs `ret 60.7` / `+1.20` revs for pure PPO (`1.4M` env steps)
+[Wonik Allegro](https://github.com/google-deepmind/mujoco_menagerie/tree/main/wonik_allegro) 6-DoF SE(3) in-hand rotation from scratch - co-trains PPO + PCGrad(WM-BPTT), then polishes with pure PPO (`cube`: `ret 152.7` / `+3.87` mean revs at `100%` survival vs `+1.20` for pure PPO in `1.4M` steps). Pass `--distill-vision` to distill into a 3-camera `48x48` [VisionSimba](https://pypi.org/project/x-mlps-pytorch/) student via [DaggerDistiller](https://pypi.org/project/x-ppo/) (`+3.87` revs, `100%` survival in `107k` steps), or `--shape` for additional polyhedra (`icosahedron` `+5.31`, `tri_prism` `+2.86`, `tetrahedron` `+2.29`, all `100%` survival):
 
 ```bash
 $ uv run train_allegro_rotate.py
+$ uv run train_allegro_rotate.py --distill-vision
+$ uv run train_allegro_rotate.py --shape tetrahedron   # cube | tri_prism | tetrahedron | octahedron | dodecahedron | icosahedron
 ```
 
 <a href="./assets/allegro/allegro_ppo_vs_cotrain.mp4"><img src="./assets/allegro/allegro_ppo_vs_cotrain.webp" width="700px"></img></a>
 
-<img src="./assets/allegro/allegro_convergence.png" width="700px"></img>
-
-3-camera vision student distillation ([VisionSimba](https://pypi.org/project/x-mlps-pytorch/) from `x-mlps-pytorch` + [DaggerDistiller](https://pypi.org/project/x-ppo/) from `x-ppo`) - distills the privileged teacher into a deployable visuomotor policy receiving only 32-d hand proprioception and 3 fixed `48x48` RGB cameras centered 120° apart on the hand/object (zero privileged object pose or velocity). Reaches `ret 154.3` / `+3.87` mean revs (`best` `+3.95`, `100%` survival across all 16 held-out yaws) in `107k` DAgger steps with `0.0025` action MSE (`5.2x` tighter than a blind proprio-only control) and `2.0 mm` 3D cube localization from pixels alone; blacking out or freezing the cameras drops full-episode survival from `100%` to `50%` / `44%`.
-
-```bash
-# train privileged teacher then distill into 3-camera VisionSimba student
-$ uv run train_allegro_rotate.py --distill-vision
-
-# or distill directly from an existing teacher checkpoint
-$ uv run train_allegro_rotate.py --distill-vision --teacher-ckpt path/to/allegro_cotrain_best.pt
-```
-
 <a href="./assets/allegro/allegro_vision_student.mp4"><img src="./assets/allegro/allegro_vision_student.webp" width="700px"></img></a>
 
-<img src="./assets/allegro/allegro_vision_dagger.png" width="700px"></img>
+<a href="./assets/allegro/allegro_icosahedron.mp4"><img src="./assets/allegro/allegro_icosahedron.webp" width="350px"></img></a>
 
-Additional polyhedral shapes (`cube`, `tri_prism`, `tetrahedron`, `octahedron`, `dodecahedron`, `icosahedron`) are selectable via `--shape` (each saves into `./results_allegro_se3/<shape>` with shape-appropriate defaults; `--distill-vision` inherits the teacher's shape automatically). From scratch: `icosahedron` (20 faces) reaches `ret 222.0` / `+5.31` mean revs (`+5.62` best) at `100%` survival in `1.4M` steps; sharp 60°-corner `tri_prism` (5 faces) breaks out via Phase 1 `Co-Train PPO + PCGrad(WM-BPTT, H=6)` (`0 → 1.6M`) then grounds via Phase 2 `Pure PPO` (`1.6M → 2.8M`) to reach `ret 101.9` / `+2.86` mean revs (`+3.50` best) at `100%` survival. `tetrahedron` is currently unsolved from scratch (open challenge; physically rotatable — the from-scratch `tri_prism` policy transfers zero-shot at `+1.62` revs / `98%` survival):
-
-```bash
-$ uv run train_allegro_rotate.py --shape icosahedron
-$ uv run train_allegro_rotate.py --shape dodecahedron
-$ uv run train_allegro_rotate.py --shape octahedron
-$ uv run train_allegro_rotate.py --shape tri_prism
-$ uv run train_allegro_rotate.py --shape tetrahedron   # unsolved from scratch yet
-```
-
-<a href="./assets/allegro/allegro_icosahedron.mp4"><img src="./assets/allegro/allegro_icosahedron.webp" width="345px"></img></a>
-<a href="./assets/allegro/allegro_tri_prism.mp4"><img src="./assets/allegro/allegro_tri_prism.webp" width="345px"></img></a>
-
-<img src="./assets/allegro/allegro_tri_prism_convergence.png" width="700px"></img>
+<img src="./assets/allegro/allegro_convergence.png" width="700px"></img>
 
 ## Citations
 
