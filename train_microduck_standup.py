@@ -84,10 +84,10 @@ SIT_Z, STAND_Z, STAND_HEAD_Z = 0.060, 0.115, 0.230
 LEG_IDX, HEAD_IDX = [0, 1, 2, 3, 4, 9, 10, 11, 12, 13], [5, 6, 7, 8]
 SIT_OVERRIDES = {1: 0.0, 2: -0.4079, 3: 1.35, 4: 0.0, 10: 0.0, 11: 0.4079, 12: -1.35, 13: 0.0}
 
-# 47-d yaw-invariant state:
+# 49-d yaw-invariant state:
 #   [0:3] g | [3:6] ang_local | [6:20] q_rel | [20:34] dq   (34-d deployable proprioception)
-#   [34:37] lin_heading | [37] trunk_h | [38:40] foot_min_z | [40:42] foot_flat | [42:46] foot_vxy | [46] head_z
-DIM_PROPRIO, DIM_STATE = 34, 47
+#   [34:37] lin_heading | [37] trunk_h | [38:40] foot_min_z | [40:42] foot_flat | [42:46] foot_vxy | [46] head_z | [47:49] rel_xy_heading
+DIM_PROPRIO, DIM_EMP_STATE, DIM_STATE = 34, 47, 49
 
 # helpers
 
@@ -152,6 +152,7 @@ class MicroDuckStandUpEnvs:
         self.datas = [mujoco.MjData(model) for _ in range(num_envs)]
         self.rngs = [np.random.default_rng(seed + i) for i in range(num_envs)]
         self.steps = np.zeros(num_envs, dtype = np.int64)
+        self.xy0 = np.zeros((num_envs, 2), dtype = np.float64)
         self.states = np.zeros((num_envs, DIM_STATE), dtype = np.float32)
         self.contacts = np.zeros((num_envs, NUM_FEET), dtype = np.float32)
         self.body_contacts = np.zeros((num_envs, NUM_BODY_CONTACTS), dtype = np.float32)
@@ -225,13 +226,15 @@ class MicroDuckStandUpEnvs:
                 out[ch] = 1.0
         return out
 
-    def _extract_state(self, d: mujoco.MjData) -> np.ndarray:
+    def _extract_state(self, d: mujoco.MjData, xy0: np.ndarray) -> np.ndarray:
         g = -(d.xmat[TRUNK_BODY].reshape(3, 3).T @ WORLD_UP)
         ang_local, lin_w = self._obj_vel(d, TRUNK_BODY, 1)[:3], self._obj_vel(d, TRUNK_BODY, 0)[3:6]
         qw, qx, qy, qz = d.qpos[3:7]
         yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
         cy, sy = math.cos(yaw), math.sin(yaw)
         lin_h = np.array([cy * lin_w[0] + sy * lin_w[1], -sy * lin_w[0] + cy * lin_w[1], lin_w[2]])
+        dxy = d.xpos[TRUNK_BODY, :2] - xy0
+        rel_xy = np.array([cy * dxy[0] + sy * dxy[1], -sy * dxy[0] + cy * dxy[1]])
 
         foot_min_z, foot_flat, foot_vxy = np.empty(NUM_FEET), np.empty(NUM_FEET), np.empty(4)
         for fi in range(NUM_FEET):
@@ -242,7 +245,7 @@ class MicroDuckStandUpEnvs:
             fvx, fvy = self._obj_vel(d, int(self.foot_bodies[fi]), 0)[3:5]
             foot_vxy[2 * fi], foot_vxy[2 * fi + 1] = cy * fvx + sy * fvy, -sy * fvx + cy * fvy
 
-        return np.concatenate([g, ang_local, d.qpos[7:] - self.home_qpos[7:], d.qvel[6:], lin_h, [d.xpos[TRUNK_BODY, 2]], foot_min_z, foot_flat, foot_vxy, [d.xpos[self.head_body, 2]]]).astype(np.float32)
+        return np.concatenate([g, ang_local, d.qpos[7:] - self.home_qpos[7:], d.qvel[6:], lin_h, [d.xpos[TRUNK_BODY, 2]], foot_min_z, foot_flat, foot_vxy, [d.xpos[self.head_body, 2]], rel_xy]).astype(np.float32)
 
     def reset_one(self, i: int, pose_name: str, *, pose_idx: int | None = None, clean: bool = False):
         d, rng, poses = self.datas[i], self.rngs[i], self._pose_bank[pose_name]
@@ -253,8 +256,9 @@ class MicroDuckStandUpEnvs:
             d.qvel[:] = rng.uniform(-0.06, 0.06, size = self.model.nv)
         d.ctrl[:] = d.qpos[7:].copy()
         mujoco.mj_forward(self.model, d)
+        self.xy0[i] = d.xpos[TRUNK_BODY, :2].copy()
         self.env_poses[i], self.steps[i] = pose_name, 0
-        self.states[i] = self._extract_state(d)
+        self.states[i] = self._extract_state(d, self.xy0[i])
         self.body_contacts[i] = self._body_contacts(d)
         self.contacts[i] = self.body_contacts[i, :NUM_FEET]
 
@@ -283,7 +287,7 @@ class MicroDuckStandUpEnvs:
             if not (np.isfinite(d.qpos).all() and np.isfinite(d.qvel).all()):
                 next_s[i], next_bc[i], next_c[i], terms[i] = self.states[i], 0.0, 0.0, True
             else:
-                next_s[i] = self._extract_state(d)
+                next_s[i] = self._extract_state(d, self.xy0[i])
                 next_bc[i] = self._body_contacts(d)
                 next_c[i] = next_bc[i, :NUM_FEET]
             self.states[i], self.body_contacts[i], self.contacts[i] = next_s[i], next_bc[i], next_c[i]
@@ -333,7 +337,7 @@ def _eval_emp_chunk(chunk: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
 class EmpowermentBuffer:
     def __init__(self, max_size: int = 16000):
         self.max_size, self.ptr, self.size = max_size, 0, 0
-        self.states, self.values = np.zeros((max_size, DIM_STATE), dtype = np.float32), np.zeros(max_size, dtype = np.float32)
+        self.states, self.values = np.zeros((max_size, DIM_EMP_STATE), dtype = np.float32), np.zeros(max_size, dtype = np.float32)
         self.rng = np.random.default_rng(1)
 
     def add(self, states: np.ndarray, values: np.ndarray):
@@ -351,15 +355,16 @@ class EmpowermentBuffer:
         return as_tensor(self.states[ids], device = device), as_tensor(self.values[ids], device = device)
 
 class EmpowermentNet(Module):
-    def __init__(self, dim_state: int = DIM_STATE, dim_hidden: int = 256, max_nats: float = 6.5):
+    def __init__(self, dim_state: int = DIM_EMP_STATE, dim_hidden: int = 256, max_nats: float = 6.5):
         super().__init__()
         self.max_nats = float(max_nats)
         self.state_normalizer = WelfordNormalizer(data_shape = dim_state)
         self.net = Sequential(Linear(dim_state, dim_hidden), SiLU(), Linear(dim_hidden, dim_hidden), SiLU(), Linear(dim_hidden, dim_hidden), SiLU(), Linear(dim_hidden, 1))
 
     def forward(self, state: Tensor, *, update_normalizer: bool = False) -> Tensor:
-        self.state_normalizer.update(state) if update_normalizer else self.state_normalizer.init_stats(state)
-        sn = ((state - self.state_normalizer.mean) / self.state_normalizer.std.clamp_min(0.10)).clamp(-10.0, 10.0)
+        s = state[..., :DIM_EMP_STATE]
+        self.state_normalizer.update(s) if update_normalizer else self.state_normalizer.init_stats(s)
+        sn = ((s - self.state_normalizer.mean) / self.state_normalizer.std.clamp_min(0.10)).clamp(-10.0, 10.0)
         return self.max_nats * torch.sigmoid(self.net(sn).squeeze(-1))
 
 # differentiable empowerment + height + dense stand-up reward
@@ -402,14 +407,23 @@ class StandUpReward(Module):
             - 0.04 * ang.square().sum(dim = -1) - 0.01 * dq.square().mean(dim = -1)
         ) * 0.10
 
-        # clip height strictly at 1.00 (no upward push above standing) + gentle overshoot cap (no sharp stillness freeze attractor)
+        # clip height strictly at 1.00 (no upward push above standing) + gentle overshoot cap + stay-in-place XY anchor
         h_bonus = 0.6 * (trunk_h / STAND_Z).clamp(0.0, 1.0) + 1.4 * (head_z / STAND_HEAD_Z).clamp(0.0, 1.0)
+        vxy_sq = vx.square() + vy.square()
         overshoot = (
             - 20.0 * F.relu(trunk_h - 0.120).square()
             - 10.0 * F.relu(head_z - 0.235).square()
-            - stand_gate * (0.25 * vz.square() + 8.0 * fl_sq)
+            - stand_gate * (0.35 * vz.square() + 8.0 * fl_sq + 1.60 * vxy_sq + 0.25 * ang[..., 2].square())
+            - 0.55 * vxy_sq
         )
-        r = self.emp_scale * e_val + self.height_weight * h_bonus + self.dense_weight * dense + overshoot
+        rel_xy = next_states[..., 47:49]
+        xy_sq = rel_xy.square().sum(dim = -1)
+        r_stay = (
+            1.60 * (0.15 + 0.85 * stand_gate) * torch.exp(-xy_sq / 0.025)
+            + 0.70 * (0.15 + 0.85 * stand_gate) * torch.exp(-xy_sq / 0.20)
+            - 0.65 * torch.tanh(xy_sq / 0.35)
+        )
+        r = self.emp_scale * e_val + self.height_weight * h_bonus + self.dense_weight * dense + overshoot + r_stay
 
         if exists(actions):
             pad_prev = past_actions[:, -2:] if (exists(past_actions) and past_actions.shape[1] >= 2) else actions[:, :1].expand(-1, 2, -1)
@@ -505,7 +519,7 @@ def evaluate_standup(model: mujoco.MjModel, actor: MicroDuckActor, obs_normalize
     envs.reset_eval(task_mode)
     policy = MicroDuckDeployPolicy(actor, obs_normalizer, num_episodes, device)
 
-    up_h, h_h, hd_h, fl_h, vz_h, dq_h = (np.zeros((num_episodes, horizon), dtype = np.float32) for _ in range(6))
+    up_h, h_h, hd_h, fl_h, vz_h, dq_h, xy_h = (np.zeros((num_episodes, horizon), dtype = np.float32) for _ in range(7))
     frames = []
     renderer = mujoco.Renderer(model, height = 360, width = 480) if exists(render_path) else None
     cam = mujoco.MjvCamera() if exists(render_path) else None
@@ -518,6 +532,7 @@ def evaluate_standup(model: mujoco.MjModel, actor: MicroDuckActor, obs_normalize
             up_h[:, t], h_h[:, t], hd_h[:, t], fl_h[:, t] = -st[:, 2], st[:, 37], st[:, 46], st[:, 40:42].mean(axis = -1)
             vz_h[:, t] = np.abs(st[:, 36])
             dq_h[:, t] = np.sqrt(np.mean(st[:, 20:34] ** 2, axis = -1))
+            xy_h[:, t] = np.linalg.norm(st[:, 47:49], axis = -1)
             if exists(renderer):
                 tiles = []
                 for idx in range(min(4, num_episodes)):
@@ -535,7 +550,15 @@ def evaluate_standup(model: mujoco.MjModel, actor: MicroDuckActor, obs_normalize
         imageio.imwrite(render_path.with_name('filmstrip.png'), np.concatenate([frames[j] for j in idx], axis = 1))
 
     end_stood = ((up_h >= 0.90) & (h_h >= 0.098) & (hd_h >= 0.195))[:, -50:].mean(axis = 1) >= 0.90
-    per_pose = {k: v for p in EVAL_POSES if (idxs := [i for i, ep in enumerate(envs.env_poses) if ep == p]) for k, v in ((f'stand_{p}', float(end_stood[idxs].mean())), (f'h_{p}_cm', float(h_h[idxs, -50:].mean() * 100.0)))}
+    per_pose = {
+        k: v
+        for p in EVAL_POSES if (idxs := [i for i, ep in enumerate(envs.env_poses) if ep == p])
+        for k, v in (
+            (f'stand_{p}', float(end_stood[idxs].mean())),
+            (f'h_{p}_cm', float(h_h[idxs, -50:].mean() * 100.0)),
+            (f'drift_{p}_cm', float(xy_h[idxs, -1].mean() * 100.0))
+        )
+    }
     ss = slice(max(0, horizon - 100), horizon)
     return dict(
         ev_stand_rate = float(end_stood.mean()),
@@ -544,6 +567,8 @@ def evaluate_standup(model: mujoco.MjModel, actor: MicroDuckActor, obs_normalize
         ev_max_h_cm = float(h_h[:, ss].max() * 100.0),
         ev_head_cm = float(hd_h[:, -50:].mean() * 100.0),
         ev_flat_end = float(fl_h[:, -50:].mean()),
+        ev_xy_drift_cm = float(xy_h[:, -1].mean() * 100.0),
+        ev_max_xy_drift_cm = float(xy_h.max(axis = 1).mean() * 100.0),
         ev_steady_vz = float(vz_h[:, ss].mean()),
         ev_steady_dq = float(dq_h[:, ss].mean()),
         **per_pose,
@@ -679,7 +704,7 @@ def train(
                         supermimic.obs_normalizer.init_stats(cur_s_t[:, :DIM_PROPRIO])
                     if step_k % emp_every == 0:
                         for i in range(num_envs):
-                            pending_s.append(cur_s[i].copy()); pending_qq.append((train_envs.datas[i].qpos.copy(), train_envs.datas[i].qvel.copy()))
+                            pending_s.append(cur_s[i, :DIM_EMP_STATE].copy()); pending_qq.append((train_envs.datas[i].qpos.copy(), train_envs.datas[i].qvel.copy()))
 
                     act_t = deploy(cur_s_t, random = random)
                     if mppi and (not random) and (step_k % 2 == 0) and (num_envs > 8):
@@ -734,14 +759,14 @@ def train(
             history.append(dict(iteration = it, env_steps = total_steps, elapsed_s = round(elapsed, 1), wm_loss = round(wm_loss, 4), **c_extra, **ev))
             p_str = ' '.join(f'{p[:3]}:{ev.get(f"stand_{p}", 0)*100:.0f}%({ev.get(f"h_{p}_cm", 0):.1f})' for p in EVAL_POSES if f'stand_{p}' in ev)
             c_str = f' | c_f/b {contact_stats.foot_acc*100:4.1f}/{contact_stats.body_acc*100:4.1f}%' if exists(contact_stats) else ''
-            print(f'[MicroDuck-StandUp] it {it:4d} | steps {total_steps:7d} | wm {wm_loss:.4f}{c_str} | hold {ev["stand_hold"]*100:3.0f}% | stand {ev["ev_stand_rate"]*100:5.1f}% [{p_str}] | h {ev["ev_height_cm"]:4.1f} hd {ev["ev_head_cm"]:4.1f} up {ev["ev_upright_end"]:+.2f} fl {ev["ev_flat_end"]:.2f} vz {ev["ev_steady_vz"]:.3f} dq {ev["ev_steady_dq"]:.2f} | {elapsed:5.1f}s', flush = True)
+            print(f'[MicroDuck-StandUp] it {it:4d} | steps {total_steps:7d} | wm {wm_loss:.4f}{c_str} | hold {ev["stand_hold"]*100:3.0f}% | stand {ev["ev_stand_rate"]*100:5.1f}% [{p_str}] | h {ev["ev_height_cm"]:4.1f} hd {ev["ev_head_cm"]:4.1f} up {ev["ev_upright_end"]:+.2f} drift {ev["ev_xy_drift_cm"]:4.1f}cm (max {ev["ev_max_xy_drift_cm"]:4.1f}) | {elapsed:5.1f}s', flush = True)
 
-            score = 3.0 * ev['ev_stand_rate'] + 0.5 * ev['ev_upright_end'] + 0.4 * min(1.0, ev['ev_height_cm'] / 11.5) + 0.6 * min(1.0, ev['ev_head_cm'] / 23.0) + 0.2 * ev['ev_flat_end'] + 0.2 * ev['stand_hold']
+            score = 3.0 * ev['ev_stand_rate'] + 0.5 * ev['ev_upright_end'] + 0.4 * min(1.0, ev['ev_height_cm'] / 11.5) + 0.6 * min(1.0, ev['ev_head_cm'] / 23.0) + 0.2 * ev['ev_flat_end'] + 0.2 * ev['stand_hold'] - 1.8 * (ev['ev_xy_drift_cm'] / 100.0) - 0.5 * (ev['ev_max_xy_drift_cm'] / 100.0)
             if score > best_score:
                 best_score = score
                 torch.save(dict(iteration = it, actor = ema_actor.ema_model.state_dict(), obs_normalizer = supermimic.obs_normalizer.state_dict(), config = policy_config), ckpt_path)
 
-            ok = ev['ev_stand_rate'] >= early_stop_stand_rate and ev['stand_hold'] >= 1.0 and ev['ev_upright_end'] >= 0.95 and ev['ev_height_cm'] >= 11.2 and ev['ev_head_cm'] >= 21.5
+            ok = ev['ev_stand_rate'] >= early_stop_stand_rate and ev['stand_hold'] >= 1.0 and ev['ev_upright_end'] >= 0.95 and ev['ev_height_cm'] >= 11.2 and ev['ev_head_cm'] >= 21.5 and ev['ev_xy_drift_cm'] <= 25.0
             converged_streak = (converged_streak + 1) if ok else 0
             return (it > 0) and (early_stop_patience > 0) and (converged_streak >= early_stop_patience)
 

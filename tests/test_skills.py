@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+import pytest
+import torch
+
+from supermimic_pytorch import (
+    AnticipatoryContactHead,
+    CommanderSpec,
+    Critic,
+    SkillActor,
+    SkillBank,
+    SkillCommander,
+    SkillMacroWorldModel,
+    SkillSpec,
+    SuperMimic,
+    WorldModel,
+    ensure_base_init,
+    list_skills,
+    load_commander,
+    merge_skills,
+    save_commander,
+    save_skill
+)
+
+def make_spec(
+    name: str = 'gait',
+    *,
+    sensor_type: str = 'none',
+    dim_sensor: int = 0,
+    entry_upright_min: float = 0.8,
+    cmd_mask: tuple[float, ...] = ()
+) -> SkillSpec:
+    return SkillSpec(
+        name = name,
+        robot = 'microduck',
+        dim_proprio = 34,
+        dim_action = 14,
+        dim_cmd = 4,
+        obs_window = 6,
+        action_window = 3,
+        dim_hidden = 64,
+        depth = 2,
+        sensor_type = sensor_type,
+        dim_sensor = dim_sensor,
+        proprio_scale = (1.,) * 3 + (5.,) * 3 + (1.,) * 14 + (10.,) * 14,
+        cmd_mask = cmd_mask,
+        contact_bodies = ('left_foot', 'right_foot'),
+        entry_upright_min = entry_upright_min,
+        sensor_cfg = dict(dim_embed = 32) if dim_sensor > 0 else {}
+    )
+
+def dummy_enc(spec: SkillSpec | CommanderSpec):
+    if spec.dim_sensor <= 0:
+        return None
+    dim_embed = int(spec.sensor_cfg.get('dim_embed', 32))
+    return torch.nn.Sequential(
+        torch.nn.Flatten(-2),
+        torch.nn.Linear(spec.obs_window * spec.dim_sensor, dim_embed)
+    )
+
+def test_shared_trunk_and_zero_init_sensor_port():
+    spec_p = make_spec('gait')
+    spec_v = make_spec('dodge', sensor_type = 'dummy', dim_sensor = 24)
+    assert spec_p.trunk_signature() == spec_v.trunk_signature()
+
+    actor_p = SkillActor(spec_p)
+    actor_v = SkillActor(spec_v, sensor_encoder = dummy_enc(spec_v), dim_sensor_embed = 32)
+    actor_v.load_trunk_state_dict(actor_p.trunk_state_dict())
+
+    prop = torch.randn(4, 6, 34)
+    cmd = torch.randn(4, 6, 4)
+    sens = torch.randn(4, 6, 24)
+    act = torch.randn(4, 3, 14)
+
+    x_p = torch.cat((torch.cat((prop, cmd), dim = -1).reshape(4, -1), act.reshape(4, -1)), dim = -1)
+    x_v = torch.cat((torch.cat((prop, cmd, sens), dim = -1).reshape(4, -1), act.reshape(4, -1)), dim = -1)
+
+    with torch.no_grad():
+        assert torch.allclose(actor_p(x_p), actor_v(x_v), atol = 1e-6)
+        assert torch.allclose(actor_p.latent(x_p), actor_v.latent(x_v), atol = 1e-6)
+
+def test_skill_actor_supermimic_and_contact_aux():
+    actor = SkillActor(make_spec('gait'))
+    wm = WorldModel(dim_state = 51, dim_action = 14, dim_sim_context = 0, dim_hiddens = (64, 64), num_contacts = 2)
+    critic = Critic(dim_state = 51, dim_goal = 0, dim_sim_context = 0, dim_hiddens = (64, 64), state_normalizer = wm.state_normalizer)
+    sm = SuperMimic(
+        actor = actor,
+        world_model = wm,
+        critic = critic,
+        state_to_obs = lambda s, _ = None: torch.cat((s[..., :34], s[..., 47:51]), dim = -1),
+        obs_history = actor.obs_history,
+        action_history = actor.action_history,
+        obs_normalizer = False
+    )
+    head = AnticipatoryContactHead.from_supermimic(sm, num_contacts = 2, num_bins = 4, bin_width = 5)
+
+    T = 6 + head.horizon + 1
+    states = torch.randn(4, T, 51)
+    actions = torch.randn(4, T, 14).clamp(-1., 1.)
+    contacts = (torch.rand(4, T, 2) > 0.5).float()
+
+    a_loss, c_loss, _ = head.actor_critic_losses(sm, states, actions, contacts, t0 = 6)
+    assert torch.isfinite(a_loss) and torch.isfinite(c_loss)
+    (a_loss + c_loss).backward()
+    assert any(p.grad is not None and p.grad.norm() > 0 for p in actor.parameters())
+
+def test_save_load_list_and_merge_methods(tmp_path):
+    specs = [
+        make_spec('gait'),
+        make_spec('standup', entry_upright_min = 0.),
+        make_spec('dodge', sensor_type = 'dummy', dim_sensor = 24)
+    ]
+    base_trunk, base_hash = ensure_base_init(specs[0], tmp_path, seed = 7)
+    assert ensure_base_init(specs[2], tmp_path, seed = 7)[1] == base_hash
+
+    for sp in specs:
+        actor = SkillActor(sp, sensor_encoder = dummy_enc(sp), dim_sensor_embed = 32)
+        actor.load_trunk_state_dict(base_trunk)
+        with torch.no_grad():
+            for p in actor.net.parameters():
+                p.add_(0.05 * torch.randn_like(p))
+        save_skill(tmp_path / sp.name, actor, base_init_hash = base_hash, metrics = dict(score = 1.))
+
+    assert list_skills(tmp_path) == ['dodge', 'gait', 'standup']
+
+    for method in ('linear', 'slerp', 'task_arithmetic', 'ties', 'dare_ties'):
+        dirs = [tmp_path / 'gait', tmp_path / 'standup'] if method == 'slerp' else [tmp_path / 'gait', tmp_path / 'standup', tmp_path / 'dodge']
+        merged, out = merge_skills(
+            dirs,
+            tmp_path / f'merged_{method}',
+            method = method,
+            skills_root = tmp_path,
+            dare_drop = 0.2 if method == 'dare_ties' else 0.
+        )
+        assert (out / 'manifest.json').exists() and (out / 'policy.pt').exists()
+        y = merged(torch.randn(2, merged.obs_window * merged.dim_obs_step + merged.dim_act_flat))
+        assert y.shape == (2, 14) and torch.isfinite(y).all()
+
+def test_skill_bank_crossfade_cmd_mask_and_blending(tmp_path):
+    specs = [
+        make_spec('gait', entry_upright_min = 0.8, cmd_mask = (1., 1., 1., 0.)),
+        make_spec('standup', entry_upright_min = 0., cmd_mask = (0., 0., 0., 0.)),
+        make_spec('dodge', sensor_type = 'dummy', dim_sensor = 24, entry_upright_min = 0.8, cmd_mask = (0., 0., 0., 0.))
+    ]
+    for sp in specs:
+        save_skill(tmp_path / sp.name, SkillActor(sp, sensor_encoder = dummy_enc(sp), dim_sensor_embed = 32))
+
+    bank = SkillBank.from_folder(
+        tmp_path,
+        ['gait', 'standup', 'dodge'],
+        batch_size = 3,
+        sensor_encoder_factory = dummy_enc,
+        crossfade_steps = 4,
+        recovery_crossfade_steps = 10
+    )
+    p = torch.randn(3, 34)
+    c = torch.randn(3, 4)
+    s = dict(dummy = torch.randn(3, 24))
+
+    bank.step(p, cmd = c, sensors = s, skill_ids = torch.tensor([1, 0, 0]))
+    bank.step(p, cmd = c, sensors = s, skill_ids = torch.tensor([0, 2, 0]))
+    assert tuple(bank.fade_counter.tolist()) == (9, 3, 0)
+    assert bank.feedback().shape == (3, 7)
+
+    # cmd_mask zeros command inputs for autonomous skills
+    bank.reset()
+    a_nz = bank.step(torch.zeros(3, 34), cmd = torch.ones(3, 4), sensors = s, skill_ids = torch.tensor([1, 1, 1]))
+    bank.reset()
+    a_z = bank.step(torch.zeros(3, 34), cmd = torch.zeros(3, 4), sensors = s, skill_ids = torch.tensor([1, 1, 1]))
+    assert torch.allclose(a_nz, a_z, atol = 1e-6)
+
+    # soft blending + gated residual
+    w = torch.tensor([[0.6, 0.1, 0.3], [0.1, 0.8, 0.1], [0.2, 0.2, 0.6]])
+    a_blend = bank.step(
+        p, cmd = c, sensors = s,
+        skill_weights = w,
+        residual = torch.full((3, 14), 0.1),
+        residual_gate = torch.tensor([0.5, 0., 1.])
+    )
+    assert a_blend.shape == (3, 14) and torch.isfinite(a_blend).all() and (a_blend.abs() <= 1. + 1e-6).all()
+
+@pytest.mark.parametrize('num_skills', [3, 5])
+@pytest.mark.parametrize('routing', ['discrete', 'soft'])
+def test_commander_macro_world_model_bptt_and_io(tmp_path, num_skills: int, routing: str):
+    names = tuple(f'skill_{i}' for i in range(num_skills))
+    spec = CommanderSpec(
+        name = 'cmd',
+        robot = 'microduck',
+        skill_names = names,
+        dim_proprio = 34,
+        dim_action = 14,
+        obs_window = 4,
+        action_window = 2,
+        routing = routing,
+        dim_hidden = 64,
+        depth = 2,
+        sensor_type = 'dummy',
+        dim_sensor = 16,
+        proprio_scale = (1.,) * 34,
+        sensor_cfg = dict(dim_embed = 32)
+    )
+    commander = SkillCommander(spec, sensor_encoder = dummy_enc(spec), dim_sensor_embed = 32)
+    dim_state = 47 + spec.dim_feedback + spec.dim_goal + 6
+    macro_wm = SkillMacroWorldModel(
+        dim_state = dim_state,
+        dim_action = spec.dim_macro_action,
+        dim_sim_context = 0,
+        dim_hiddens = (64, 64),
+        num_skills = num_skills,
+        routing = routing
+    )
+    torch.nn.init.normal_(macro_wm.to_state_pred.weight, std = 0.05)
+    critic = Critic(dim_state = dim_state, dim_goal = 0, dim_sim_context = 0, dim_hiddens = (64, 64), state_normalizer = macro_wm.state_normalizer)
+
+    def state_to_obs(s, _ = None):
+        return torch.cat((
+            s[..., :34],
+            s[..., 47 : 47 + spec.dim_feedback + spec.dim_goal],
+            torch.zeros((*s.shape[:-1], 16))
+        ), dim = -1)
+
+    sm = SuperMimic(
+        actor = commander,
+        world_model = macro_wm,
+        critic = critic,
+        state_to_obs = state_to_obs,
+        obs_history = commander.obs_history,
+        action_history = commander.action_history,
+        obs_normalizer = False,
+        reward_fn = lambda ns, *_, **__: -ns[..., :3].square().mean(dim = -1)
+    )
+    rollout = sm(torch.randn(4, dim_state), num_rollout_timesteps = 5)
+    loss = sm.actor_loss(rollout.rewards, final_state = rollout.states[:, -1])
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(p.grad is not None and p.grad.norm() > 0 for p in commander.parameters())
+
+    save_commander(tmp_path / 'cmd', commander, world_model = macro_wm, metrics = dict(score = 0.9))
+    loaded, loaded_spec, _ = load_commander(tmp_path / 'cmd', sensor_encoder_factory = dummy_enc)
+    assert loaded_spec.skill_names == names
+    x = torch.randn(2, commander.obs_window * commander.dim_obs_step + commander.dim_act_flat)
+    with torch.no_grad():
+        assert torch.allclose(commander.eval()(x), loaded(x), atol = 1e-6)
+
+def test_microduck_skills_and_gauntlet_smoke(tmp_path):
+    from train_microduck_skill import (
+        COMMANDERS,
+        SPIDER_DIM,
+        SPIDER_H,
+        SPIDER_W,
+        TASKS,
+        MicroDuckEnvs,
+        SpiderEyesEncoder,
+        extract_spider_cues,
+        make_sensor_encoder
+    )
+
+    enc = SpiderEyesEncoder()
+    pano = torch.rand(2, 6, SPIDER_DIM, requires_grad = True)
+    enc(pano).sum().backward()
+    assert pano.grad is not None and pano.grad.norm() > 0
+
+    img = torch.full((1, 3, SPIDER_H, SPIDER_W), 0.2)
+    rear_c = (SPIDER_W // 2) + 5
+    img[0, :, 4:6, rear_c - 1 : rear_c + 1] = torch.tensor([1., 0.28, 0.03]).view(3, 1, 1)
+    cues = extract_spider_cues(img.reshape(1, -1))
+    assert float(cues[0, 0]) > 0.90 and float(cues[0, 2]) < -0.90
+
+    sigs = []
+    for name, cls in TASKS.items():
+        sp = cls().skill_spec()
+        sigs.append(sp.trunk_signature())
+        actor = SkillActor(sp, sensor_encoder = make_sensor_encoder(sp), dim_sensor_embed = int(sp.sensor_cfg.get('dim_embed', 128)))
+        save_skill(tmp_path / name, actor)
+    assert len(set(sigs)) == 1
+
+    ctask = COMMANDERS['gauntlet']()
+    ctask.horizon = 6
+    bank = SkillBank.from_folder(tmp_path, ['gait', 'standup', 'dodge'], batch_size = 2, sensor_encoder_factory = make_sensor_encoder)
+    cspec = ctask.commander_spec(bank, {})
+    cmdr = SkillCommander(cspec, sensor_encoder = make_sensor_encoder(cspec), dim_sensor_embed = int(cspec.sensor_cfg.get('dim_embed', 128)))
+    envs = MicroDuckEnvs(ctask.compile_model(), ctask, bank = bank, num_envs = 2, seed = 0)
+    rew_fn = ctask.make_reward(num_skills = bank.num_skills)
+
+    for _ in range(3):
+        a = torch.randn(2, cmdr.dim_action).clamp(-1., 1.)
+        ns, sens, _, _, _, _ = envs.step(a, commander = cmdr)
+        assert ns.shape == (2, envs.dim_state) and sens.shape == (2, cspec.dim_sensor)
+        assert torch.isfinite(rew_fn(torch.from_numpy(ns)[:, None, :], actions = a[:, None, :])).all()
+
+def test_external_task_plugin_and_four_skill_bank(tmp_path):
+    from train_microduck_skill import TASKS, MicroDuckEnvs, make_sensor_encoder, resolve_task
+
+    plugin = tmp_path / 'custom_skill.py'
+    plugin.write_text(
+        'import numpy as np\n'
+        'from train_microduck_skill import Task, fall_prob, reset_standing\n'
+        'class BowTask(Task):\n'
+        '    name = "bow"\n'
+        '    horizon = 10\n'
+        '    cmd_mask = (0., 0., 0., 0.)\n'
+        '    def reset_env(self, model, d, rng, *, env_idx = 0, eval_mode = False):\n'
+        '        reset_standing(model, d, rng, eval_mode = eval_mode)\n'
+        '        return np.zeros(4, dtype = np.float32)\n'
+        '    def reward(self, c, s, **_):\n'
+        '        return c.upright\n'
+        '    def terminate(self, s, references = None):\n'
+        '        return fall_prob(s)\n'
+    )
+
+    bow = resolve_task(f'{plugin}:BowTask', TASKS)
+    spin = resolve_task('spin', TASKS)
+    assert bow.skill_spec().trunk_signature() == spin.skill_spec().trunk_signature()
+
+    envs = MicroDuckEnvs(bow.compile_model(), bow, num_envs = 2, seed = 0)
+    ns, _, _, _, _, _ = envs.step(torch.zeros(2, 14).numpy())
+    assert ns.shape == (2, envs.dim_state)
+    assert torch.isfinite(bow.make_reward()(torch.from_numpy(ns)[:, None, :])).all()
+
+    for t in (resolve_task('gait', TASKS), resolve_task('standup', TASKS), resolve_task('dodge', TASKS), spin, bow):
+        sp = t.skill_spec()
+        actor = SkillActor(sp, sensor_encoder = make_sensor_encoder(sp), dim_sensor_embed = int(sp.sensor_cfg.get('dim_embed', 128)))
+        save_skill(tmp_path / sp.name, actor)
+
+    bank = SkillBank.from_folder(tmp_path, ['gait', 'standup', 'dodge', 'spin', 'bow'], batch_size = 2, sensor_encoder_factory = make_sensor_encoder)
+    assert bank.num_skills == 5
+    out = bank.step(torch.zeros(2, 34), skill_ids = torch.tensor([3, 4]))
+    assert out.shape == (2, 14) and torch.isfinite(out).all()
