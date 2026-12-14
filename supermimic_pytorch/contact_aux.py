@@ -57,13 +57,13 @@ def future_contact_bins(
     mask = einx.less('t, k -> t k', t + bin_width, steps - k * bin_width)
     return targets, mask
 
-def actor_window_features(supermimic, states: Tensor, actions: Tensor, t0: int) -> Tensor:
+def actor_window_features(supermimic, states: Tensor, actions: Tensor, t0: int, *, sim_context: Tensor | None = None) -> Tensor:
     obs_w = supermimic.obs_history.window_size if exists(supermimic.obs_history) else 1
     act_w = supermimic.action_history.window_size if exists(supermimic.action_history) else 0
 
     assert t0 >= max(obs_w - 1, act_w), f't0={t0} too small for obs_window={obs_w}, action_window={act_w}'
 
-    obs = supermimic.state_to_obs(states[:, t0 - obs_w + 1 : t0 + 1], None)
+    obs = supermimic.state_to_obs(states[:, t0 - obs_w + 1 : t0 + 1], sim_context)
     if exists(supermimic.obs_normalizer):
         obs = supermimic.obs_normalizer.normalize(obs)
 
@@ -224,11 +224,17 @@ class AnticipatoryContactHead(Module):
         actions: Tensor,
         contacts: Tensor,
         *,
-        t0: int
+        t0: int,
+        sim_context: Tensor | None = None
     ) -> tuple[Tensor, Tensor, ContactAuxStats]:
-        feat = actor_window_features(supermimic, states, actions, t0)
+        feat = actor_window_features(supermimic, states, actions, t0, sim_context = sim_context)
         targets, mask = self.targets(contacts[:, t0 : t0 + self.horizon])
 
         actor_loss, stats = self(supermimic.actor.latent(feat), actions[:, t0], targets = targets, mask = mask, return_stats = True)
-        critic_loss = self(supermimic.critic.latent(states[:, t0]), targets = targets, mask = mask, critic = True)
+        critic_latent = (
+            supermimic.critic.latent(states[:, t0], sim_context = sim_context)
+            if exists(sim_context)
+            else supermimic.critic.latent(states[:, t0])
+        )
+        critic_loss = self(critic_latent, targets = targets, mask = mask, critic = True)
         return actor_loss, critic_loss, stats

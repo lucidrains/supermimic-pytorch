@@ -133,6 +133,20 @@ $ uv run train_microduck.py --use_contact_aux
 
 <img src="./assets/microduck/microduck_convergence.png" width="700px"></img>
 
+MicroDuck rugged terrain - trains a local-LiDAR teacher across 5 procedural rugged terrains (`stairs`, `rough_blocks`, `ridges`, `slopes`, `mixed`) purely with SuperMimic WM-BPTT + anticipatory contact prediction (zero PPO, CPG, or mocap), then distills via [DaggerDistiller](https://pypi.org/project/x-ppo/) into a 2-eye `48x32` stereo RGB [VisionSimba](https://pypi.org/project/x-mlps-pytorch/) student with an epipolar cost volume (`6.0 mm` elevation MAE, `73%` unseen survival vs `74%` teacher, `69%` blind, `40%` zero-shot flat gait):
+
+```bash
+$ uv run train_microduck_rugged.py train_teacher
+$ uv run train_microduck_rugged.py distill_stereo
+$ uv run train_microduck_rugged.py render_comparison
+```
+
+<a href="./assets/microduck/microduck_rugged_comparison.mp4"><img src="./assets/microduck/microduck_rugged_comparison.webp" width="700px"></img></a>
+
+<a href="./assets/microduck/microduck_rugged_stereo.mp4"><img src="./assets/microduck/microduck_rugged_stereo.webp" width="700px"></img></a>
+
+<img src="./assets/microduck/microduck_rugged_stereo_dagger.png" width="700px"></img>
+
 MicroDuck stand-up - recovers 4/4 (sitting, prone, side, supine) into a flat-footed, calm neutral stance (`11.5–11.6 cm`) without post-standup hopping. Pass `--use_contact_aux` to `train_microduck_standup.py` for 8-body anticipatory contact prediction (`2` feet + shins, hips, trunk, head; `0.40s` lookahead):
 
 ```bash

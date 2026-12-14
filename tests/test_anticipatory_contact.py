@@ -124,3 +124,37 @@ def test_critic_latent_both_mlp_variants():
         v = critic(states)
         assert v.shape == (6,)
         assert torch.allclose(v, critic.net(states).squeeze(-1), atol = 1e-6)
+
+
+def test_actor_critic_losses_forwards_sim_context():
+    from supermimic_pytorch import SuperMimic, WorldModel
+    from train_microduck import DIM_PROPRIO, DIM_STATE, NUM_JOINTS, MicroDuckActor
+
+    seen_ctx = []
+    actor = MicroDuckActor(obs_window = 6, action_window = 3, dim_hidden = 64, depth = 2)
+    wm = WorldModel(dim_state = DIM_STATE, dim_action = NUM_JOINTS, dim_sim_context = 4, dim_hiddens = (64, 64))
+    critic = Critic(dim_state = DIM_STATE, dim_goal = 0, dim_sim_context = 4, dim_hiddens = (64, 64), normed_mlp = True)
+
+    def state_to_obs(s, ctx):
+        seen_ctx.append(ctx)
+        return s[..., :DIM_PROPRIO]
+
+    sm = SuperMimic(
+        actor = actor,
+        world_model = wm,
+        critic = critic,
+        state_to_obs = state_to_obs,
+        obs_history = actor.obs_history,
+        action_history = actor.action_history,
+        obs_normalizer = None,
+    )
+    head = AnticipatoryContactHead.from_supermimic(sm, num_contacts = 2, num_bins = 4, bin_width = 5, num_feet = 2)
+    states = torch.randn(4, 26, DIM_STATE)
+    actions = torch.randn(4, 26, NUM_JOINTS).tanh()
+    contacts = torch.randint(0, 2, (4, 26, 2)).float()
+    sim_ctx = torch.randn(4, 4)
+
+    a_loss, c_loss, stats = head.actor_critic_losses(sm, states, actions, contacts, t0 = 5, sim_context = sim_ctx)
+    (a_loss + c_loss).backward()
+    assert len(seen_ctx) == 1 and seen_ctx[0] is sim_ctx
+    assert isinstance(stats, ContactAuxStats) and math.isfinite(stats.loss)
