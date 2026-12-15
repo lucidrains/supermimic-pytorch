@@ -4,7 +4,6 @@
 # dependencies = [
 #     "supermimic-pytorch>=0.4.1",
 #     "x-mlps-pytorch>=0.7.2",
-#     "x-ppo>=0.1.4",
 #     "mujoco_warp_lucidrains_fork[mlx]>=0.0.8",
 #     "memmap-replay-buffer>=0.3.0",
 #     "mujoco>=3.12,<4.0",
@@ -23,15 +22,23 @@
 # ///
 
 """
-Rugged-terrain bipedal gait for Pollen Robotics' MicroDuck, purely with SuperMimic
-(terrain-conditioned differentiable WorldModel + BPTT + Critic + Anticipatory Contact Aux),
-distilled from a local LiDAR teacher into a deployable 2-eye stereo RGB student via DAgger.
+Rugged-terrain bipedal gait for Pollen Robotics' MicroDuck trained single-stage purely with
+SuperMimic (terrain-conditioned differentiable WorldModel + BPTT + Critic + Anticipatory
+Contact Aux) — zero teacher-to-student distillation, zero DAgger, zero gait priors (no CPG,
+no phase clock, no mocap, no PPO).
 
-Zero gait priors: no CPG, no phase clock, no mocap, no PPO.
+Vision is toggleable via `--use_vision`:
+  - `--use_vision=True` (default): single-stage Asymmetric Actor-Critic (inspired by LoNG,
+    Yang et al., 2026). Only the critic & world model see privileged terrain state; the
+    deployable actor uses 2-eye 48x32 stereo RGB (epipolar cost volume + VisionSimba) +
+    proprioception mapped to a stationary 9x5 robot-centric heightmap trained with dense
+    privileged reconstruction loss L_rec and an early sensing curriculum (p_gt: 0.80 -> 0.0).
+  - `--use_vision=False`: symmetric ground-truth local-LiDAR actor & critic (no vision).
+  - `--blind=True`: single-stage Asymmetric Actor-Critic with proprioception only (no camera).
 
-    uv run train_microduck_rugged.py train_teacher
-    uv run train_microduck_rugged.py distill_stereo
-    uv run train_microduck_rugged.py distill_stereo --blind_student=True
+    uv run train_microduck_rugged.py train --use_vision=True
+    uv run train_microduck_rugged.py train --use_vision=False
+    uv run train_microduck_rugged.py train --blind=True
     uv run train_microduck_rugged.py render_comparison
     uv run train_microduck_rugged.py run_all
 """
@@ -48,6 +55,7 @@ import math
 from pathlib import Path
 import subprocess
 import time
+from typing import Literal
 
 import fire
 import imageio.v2 as imageio
@@ -61,7 +69,7 @@ from PIL import Image, ImageDraw
 import torch
 import torch.nn.functional as F
 from torch import Tensor, as_tensor, cat
-from torch.nn import Conv2d, GroupNorm, Identity, Linear, Module, RMSNorm, Sequential, SiLU, init
+from torch.nn import Conv2d, GroupNorm, Linear, Module, RMSNorm, Sequential, SiLU, init
 from torch.nn.utils import clip_grad_norm_, clip_grad_value_
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
@@ -69,10 +77,9 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from einops import rearrange, repeat
 from ema_pytorch import EMA
 from memmap_replay_buffer import StreamReplayBuffer
-from torch_einops_utils import frozen, pad_right_at_dim, safe_cat, temp_eval
+from torch_einops_utils import frozen, pad_right_at_dim, temp_eval
 from x_mlps_pytorch import VisionSimba
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
-from x_ppo import DaggerDistiller, mse_loss
 
 from supermimic_pytorch import (
     AnticipatoryContactHead,
@@ -142,7 +149,7 @@ DIM_POSE = 4
 DIM_STATE = DIM_DYN + DIM_POSE
 DIM_WM_STEP_CTX = DIM_LIDAR + 7
 DIM_CMD = 1
-DIM_TEACHER_OBS = DIM_PROPRIO + DIM_CMD + DIM_LIDAR
+DIM_ACTOR_OBS = DIM_PROPRIO + DIM_CMD + DIM_LIDAR
 
 STONE_PALETTE = (
     np.array([0.44, 0.47, 0.51]),
@@ -164,6 +171,16 @@ def exists(v):
 
 def default(v, d):
     return v if exists(v) else d
+
+def scale_grad(t: Tensor, scale: float) -> Tensor:
+    return t if scale >= 1. else t * scale + t.detach() * (1. - scale)
+
+def cosine_decay(start: float, end: float, frac: float) -> float:
+    return end + 0.5 * (start - end) * (1. + math.cos(math.pi * min(max(frac, 0.), 1.)))
+
+def add_lidar_noise(lidar: Tensor, bias: Tensor, step_sigma: float) -> Tensor:
+    bias = bias.unsqueeze(1) if lidar.ndim == 3 else bias
+    return (lidar + bias + torch.randn_like(lidar) * step_sigma).clamp(-4., 4.)
 
 def select_device(device_str: str | None = None) -> torch.device:
     if exists(device_str):
@@ -643,7 +660,7 @@ class MicroDuckRuggedEnvs:
             self.datas.append(mujoco.MjData(m))
             self.hmaps.append(rasterize_boxes_heightfield(boxes))
 
-        self.terrain_bank = TerrainBank(self.hmaps, device = device, capacity = 192)
+        self.terrain_bank = TerrainBank(self.hmaps, device = device, capacity = 256)
         self.terrain_ids = np.arange(self.num_envs, dtype = np.float32).reshape(self.num_envs, 1)
 
         m0 = self.models[0]
@@ -1026,106 +1043,77 @@ class RuggedMicroDuckReward(Module):
 
         return (r_vel + r_alive + r_stab + r_stride + r_feet + r_smooth) * 0.25
 
-# stage 1: LiDAR teacher actor
+# stereo perception, heightmap reconstruction loss (LoNG L_rec) & unified actor
+
+def long_heightmap_loss(
+    pred_seq: Tensor,
+    gt_seq: Tensor,
+    *,
+    edge_boost: float = 2.0,
+    grad_weight: float = 0.75,
+    beta: float = 0.25,
+) -> tuple[Tensor, dict[str, float]]:
+    p = rearrange(pred_seq, '... (x y) -> ... x y', x = LIDAR_NX, y = LIDAR_NY)
+    g = rearrange(gt_seq, '... (x y) -> ... x y', x = LIDAR_NX, y = LIDAR_NY)
+
+    dx_g, dy_g = g[..., 1:, :] - g[..., :-1, :], g[..., :, 1:] - g[..., :, :-1]
+    edge_x = torch.maximum(F.pad(dx_g.abs(), (0, 0, 1, 0)), F.pad(dx_g.abs(), (0, 0, 0, 1)))
+    edge_y = torch.maximum(F.pad(dy_g.abs(), (1, 0, 0, 0)), F.pad(dy_g.abs(), (0, 1, 0, 0)))
+    w_cell = 1. + edge_boost * (torch.maximum(edge_x, edge_y) / 0.30).clamp(0., 1.)
+
+    loss_h = (w_cell * F.smooth_l1_loss(p, g, beta = beta, reduction = 'none')).mean()
+    loss_grad = (
+        F.smooth_l1_loss(p[..., 1:, :] - p[..., :-1, :], dx_g, beta = beta)
+        + F.smooth_l1_loss(p[..., :, 1:] - p[..., :, :-1], dy_g, beta = beta)
+    )
+    total = loss_h + grad_weight * loss_grad
+
+    with torch.no_grad():
+        err = (p[..., -1, :, :] - g[..., -1, :, :]) if p.ndim == 4 else (p - g)
+        stats = dict(
+            loss = float(total.detach().item()),
+            mae_mm = float((err.abs().mean() * HEIGHT_SCALE * 1000.).item()),
+            rms = float(err.square().mean().sqrt().item()),
+        )
+    return total, stats
+
+def sample_correlated_lidar_noise(batch_size: int, sigma: float, device: torch.device) -> Tensor:
+    if sigma <= 1e-6:
+        return torch.zeros((batch_size, DIM_LIDAR), device = device)
+    raw = torch.randn((batch_size, 1, LIDAR_NX, LIDAR_NY), device = device)
+    smooth = F.avg_pool2d(raw, kernel_size = 3, stride = 1, padding = 1)
+    smooth = smooth / smooth.std(dim = (2, 3), keepdim = True).clamp_min(0.25)
+    return rearrange(smooth, 'b 1 x y -> b (x y)') * sigma
+
+def augment_stereo(
+    vis: Tensor,
+    *,
+    noise_std: float = 0.025,
+    brightness_jitter: float = 0.10,
+    color_jitter: float = 0.07,
+) -> Tensor:
+    v = vis.float() * (1. / 255.) if vis.dtype == torch.uint8 else vis.float()
+    if brightness_jitter > 0.:
+        shape = (v.shape[0], 1, 1, 1, 1, 1)
+        scale = 1. + torch.empty(shape, device = v.device).uniform_(-brightness_jitter, brightness_jitter)
+        shift = torch.empty(shape, device = v.device).uniform_(-0.5 * brightness_jitter, 0.5 * brightness_jitter)
+        v = v * scale + shift
+    if color_jitter > 0.:
+        c_gain = 1. + torch.empty((v.shape[0], 1, 1, STEREO_C, 1, 1), device = v.device).uniform_(-color_jitter, color_jitter)
+        v = v * c_gain
+    if noise_std > 0.:
+        v = v + torch.randn_like(v) * noise_std
+    return v.clamp_(0., 1.)
 
 class LidarEncoder(Module):
     def __init__(self, lidar_window: int = 2, dim_embed: int = 128):
         super().__init__()
-        self.lidar_window = int(lidar_window)
-        self.net = NormedMLP(self.lidar_window * DIM_LIDAR, 128, dim_embed, activation = SiLU(), activate_last = True)
+        self.lidar_window = lidar_window
+        self.net = NormedMLP(lidar_window * DIM_LIDAR, 128, dim_embed, activation = SiLU(), activate_last = True)
         self.norm = RMSNorm(dim_embed)
 
     def forward(self, lidar_seq: Tensor) -> Tensor:
-        return self.norm(self.net(lidar_seq[:, -self.lidar_window:].reshape(lidar_seq.shape[0], -1)))
-
-class MicroDuckLidarActor(Module):
-    def __init__(
-        self,
-        obs_window: int = 6,
-        action_window: int = 3,
-        lidar_window: int = 2,
-        dim_hidden: int = 256,
-        depth: int = 3,
-        dim_lidar_embed: int = 128
-    ):
-        super().__init__()
-        self.obs_window = int(obs_window)
-        self.action_window = int(action_window)
-        self.lidar_window = int(lidar_window)
-        self.dim_obs_step = DIM_TEACHER_OBS
-        self.dim_act_flat = action_window * NUM_JOINTS
-        self.dim_hidden = int(dim_hidden)
-        self.depth = int(depth)
-        self.dim_action = NUM_JOINTS
-
-        self.obs_history = HistoryWindow(obs_window, DIM_TEACHER_OBS, pad_mode = 'replicate')
-        self.action_history = HistoryWindow(action_window, NUM_JOINTS, lag = 1, pad_mode = 'zero')
-        self.register_buffer('proprio_inv', as_tensor(1. / PROPRIO_SCALE, dtype = torch.float32), persistent = False)
-
-        self.lidar_enc = LidarEncoder(lidar_window = lidar_window, dim_embed = dim_lidar_embed)
-        dim_in = obs_window * DIM_PROPRIO + self.dim_act_flat + DIM_CMD + dim_lidar_embed
-        self.net = NormedMLP(dim_in, *([dim_hidden] * depth), NUM_JOINTS, activation = SiLU())
-        init.orthogonal_(self.net.layers[-1][0].weight, gain = 0.01)
-        init.zeros_(self.net.layers[-1][0].bias)
-
-    def _encode_hidden(self, x: Tensor | tuple[Tensor, ...]) -> tuple[tuple[int, ...], Tensor]:
-        x = cat(x, dim = -1) if isinstance(x, (list, tuple)) else x
-        lead, x = x.shape[:-1], x.reshape(-1, x.shape[-1])
-        obs_tot = self.obs_window * self.dim_obs_step
-        obs_w = rearrange(x[:, :obs_tot], 'b (w d) -> b w d', w = self.obs_window, d = self.dim_obs_step)
-        act_f = x[:, obs_tot : obs_tot + self.dim_act_flat]
-        if act_f.shape[-1] < self.dim_act_flat:
-            act_f = pad_right_at_dim(act_f, self.dim_act_flat - act_f.shape[-1], dim = -1)
-
-        prop = (obs_w[:, :, :DIM_PROPRIO] * self.proprio_inv).clamp(-10., 10.)
-        cmd_w = obs_w[:, -1, DIM_PROPRIO : DIM_PROPRIO + DIM_CMD]
-        h = cat((rearrange(prop, 'b w d -> b (w d)'), act_f, cmd_w, self.lidar_enc(obs_w[:, :, DIM_PROPRIO + DIM_CMD:])), dim = -1)
-        for layer in self.net.layers[:-1]:
-            h = layer(h)
-        return lead, h
-
-    def latent(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
-        lead, h = self._encode_hidden(x)
-        return h.reshape(*lead, self.dim_hidden)
-
-    def forward(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
-        lead, h = self._encode_hidden(x)
-        return self.net.layers[-1](h).tanh().reshape(*lead, NUM_JOINTS)
-
-class LidarDeployPolicy:
-    def __init__(self, actor: MicroDuckLidarActor, terrain_bank: TerrainBank, batch_size: int, device: torch.device, noise: float = 0.):
-        self.actor, self.terrain_bank, self.noise = actor, terrain_bank, float(noise)
-        self.obs_cache = None
-        self.action_cache = actor.action_history.init_cache(batch_size, device = device)
-        self.ar_noise = torch.zeros((batch_size, NUM_JOINTS), device = device)
-
-    def __call__(self, state: Tensor, terrain_ids: Tensor, *, random: bool = False) -> Tensor:
-        pose = state[..., DIM_DYN : DIM_DYN + DIM_POSE]
-        obs = cat((state[..., :DIM_PROPRIO], heading_cmd_from_pose(pose), self.terrain_bank.query_lidar(pose, terrain_ids)), dim = -1)
-        obs_w, self.obs_cache = self.actor.obs_history.step(obs, self.obs_cache)
-        past_act = self.actor.action_history.read(self.action_cache)
-
-        if random or self.noise > 0.:
-            rho = 0.90 if random else 0.85
-            self.ar_noise = rho * self.ar_noise + math.sqrt(1. - rho * rho) * torch.randn_like(self.ar_noise)
-
-        if random:
-            action = (self.ar_noise * 0.50).clamp(-1., 1.)
-        else:
-            feat = safe_cat((rearrange(obs_w, 'b w d -> b (w d)'), rearrange(past_act, 'b w d -> b (w d)')), dim = -1)
-            action = self.actor(feat)
-            if self.noise > 0.:
-                action = (action + self.ar_noise * self.noise).clamp(-1., 1.)
-
-        self.action_cache = self.actor.action_history.push(action, self.action_cache)
-        return action
-
-    def reset(self, done: Tensor):
-        self.obs_cache = self.actor.obs_history.reset(self.obs_cache, done)
-        self.action_cache = self.actor.action_history.reset(self.action_cache, done)
-        self.ar_noise[done] = 0.
-
-# stage 2: deployable stereo RGB student (epipolar stereo cost volume + VisionSimba)
+        return self.norm(self.net(rearrange(lidar_seq[:, -self.lidar_window:], 'b w d -> b (w d)')))
 
 class StereoVisionEncoder(Module):
     def __init__(
@@ -1137,10 +1125,10 @@ class StereoVisionEncoder(Module):
         stem_dim: int = 24,
         simba_dim: int = 64,
         simba_depth: int = 2,
-        dim_out: int = 160
+        dim_out: int = 160,
     ):
         super().__init__()
-        self.max_disp = int(max_disp)
+        self.max_disp = max_disp
         self.eye_stem = Sequential(
             Conv2d(vis_window * STEREO_C, stem_dim, kernel_size = 3, padding = 1),
             GroupNorm(4, stem_dim),
@@ -1178,151 +1166,200 @@ class StereoVisionEncoder(Module):
         ], dim = 1)
         return self.out_norm(self.vision_simba(cat((f_l, f_r, cost_vol), dim = 1)))
 
-class MicroDuckStereoStudentActor(Module):
+class MicroDuckActor(Module):
     def __init__(
         self,
+        *,
+        perception: Literal['stereo', 'lidar', 'blind'] = 'stereo',
         obs_window: int = 6,
         action_window: int = 3,
+        lidar_window: int = 2,
         vis_window: int = 2,
         dim_hidden: int = 256,
         depth: int = 3,
+        dim_lidar_embed: int = 128,
         vision_dim_out: int = 160,
-        use_vision: bool = True,
-        predict_aux_lidar: bool = True
     ):
         super().__init__()
-        self.obs_window = int(obs_window)
-        self.action_window = int(action_window)
-        self.vis_window = int(vis_window)
-        self.dim_hidden = int(dim_hidden)
-        self.depth = int(depth)
+        assert perception in ('stereo', 'lidar', 'blind')
+        self.perception = perception
+        self.has_perception = perception != 'lidar'
+        self.use_vision = perception == 'stereo'
+        self.obs_window = obs_window
+        self.action_window = action_window
+        self.lidar_window = lidar_window
+        self.vis_window = vis_window
+        self.dim_obs_step = DIM_ACTOR_OBS
+        self.dim_act_flat = action_window * NUM_JOINTS
+        self.dim_hidden = dim_hidden
+        self.depth = depth
         self.dim_action = NUM_JOINTS
-        self.use_vision = bool(use_vision)
 
+        self.obs_history = HistoryWindow(obs_window, DIM_ACTOR_OBS, pad_mode = 'replicate')
         self.proprio_history = HistoryWindow(obs_window, DIM_PROPRIO, pad_mode = 'replicate')
         self.action_history = HistoryWindow(action_window, NUM_JOINTS, lag = 1, pad_mode = 'zero')
         self.register_buffer('proprio_inv', as_tensor(1. / PROPRIO_SCALE, dtype = torch.float32), persistent = False)
 
+        # perception branch (maps 2-eye stereo RGB + proprio, or proprio alone, to stationary 9x5 heightmap)
         self.vision_encoder = StereoVisionEncoder(vis_window = vis_window, dim_out = vision_dim_out) if self.use_vision else None
-        dim_vis = vision_dim_out if self.use_vision else 0
-        dim_prop = obs_window * DIM_PROPRIO
+        dim_perc_in = (vision_dim_out if self.use_vision else 0) + obs_window * DIM_PROPRIO
+        self.heightmap_head = NormedMLP(dim_perc_in, 256, 256, lidar_window * DIM_LIDAR, activation = SiLU()) if self.has_perception else None
 
-        self.aux_feat = Identity()
-        self.net = NormedMLP(dim_prop + action_window * NUM_JOINTS + DIM_CMD + dim_vis, *([dim_hidden] * depth), NUM_JOINTS, activation = SiLU())
+        # control branch (shared across stereo, lidar, and blind modes)
+        self.lidar_enc = LidarEncoder(lidar_window = lidar_window, dim_embed = dim_lidar_embed)
+        dim_in = obs_window * DIM_PROPRIO + self.dim_act_flat + DIM_CMD + dim_lidar_embed
+        self.net = NormedMLP(dim_in, *([dim_hidden] * depth), NUM_JOINTS, activation = SiLU())
         init.orthogonal_(self.net.layers[-1][0].weight, gain = 0.01)
         init.zeros_(self.net.layers[-1][0].bias)
-        self.aux_lidar_head = NormedMLP(dim_vis + dim_prop, 256, DIM_LIDAR, activation = SiLU()) if predict_aux_lidar else None
 
-    def forward(self, state: dict[str, Tensor], *, return_aux: bool = False):
-        prop_flat = rearrange((state['proprio'] * self.proprio_inv).clamp(-10., 10.), 'b w d -> b (w d)')
-        act_flat = rearrange(state['past_act'], 'b w d -> b (w d)')
-        if self.use_vision:
-            vis = self.vision_encoder(state['vision'])
-            feat, aux_in = cat((prop_flat, act_flat, state['cmd'], vis), dim = -1), self.aux_feat(cat((vis, prop_flat), dim = -1))
-        else:
-            feat, aux_in = cat((prop_flat, act_flat, state['cmd']), dim = -1), self.aux_feat(prop_flat)
+    def perception_parameters(self):
+        params = list(self.heightmap_head.parameters()) if exists(self.heightmap_head) else []
+        return list(self.vision_encoder.parameters()) + params if exists(self.vision_encoder) else params
 
-        action = self.net(feat).tanh()
-        if return_aux:
-            return action, (self.aux_lidar_head(aux_in) if exists(self.aux_lidar_head) else None)
-        return action
+    def policy_parameters(self):
+        return list(self.lidar_enc.parameters()) + list(self.net.parameters())
 
-class StereoDeployPolicy:
-    def __init__(self, student: MicroDuckStereoStudentActor, batch_size: int, device: torch.device):
-        self.student, self.device = student, device
-        self.proprio_cache = self.vision_buf = None
-        self.action_cache = student.action_history.init_cache(batch_size, device = device)
+    def _norm_proprio(self, proprio_w: Tensor) -> Tensor:
+        return rearrange((proprio_w * self.proprio_inv).clamp(-10., 10.), 'b w d -> b (w d)')
 
-    def __call__(self, proprio: Tensor, cmd_w: Tensor, stereo_u8: np.ndarray | None = None, *, return_aux: bool = False):
-        prop_w, self.proprio_cache = self.student.proprio_history.step(proprio, self.proprio_cache)
-        state = dict(proprio = prop_w, past_act = self.student.action_history.read(self.action_cache), cmd = cmd_w)
-        if self.student.use_vision:
-            v = as_tensor(stereo_u8, dtype = torch.uint8, device = self.device)
-            self.vision_buf = (
-                repeat(v, 'b v c h w -> b t v c h w', t = self.student.vis_window).contiguous()
-                if not exists(self.vision_buf) else
-                (cat((self.vision_buf[:, 1:], v.unsqueeze(1)), dim = 1) if self.student.vis_window > 1 else v.unsqueeze(1))
-            )
-            state['vision'] = self.vision_buf
-        out = self.student(state, return_aux = return_aux)
-        self.action_cache = self.student.action_history.push(out[0] if return_aux else out, self.action_cache)
-        return out
+    def predict_heightmap(self, stereo_w: Tensor | None, proprio_w: Tensor) -> Tensor:
+        assert exists(self.heightmap_head), '`predict_heightmap` requires `perception` in ("stereo", "blind")'
+        prop_flat = self._norm_proprio(proprio_w)
+        inp = cat((self.vision_encoder(stereo_w), prop_flat), dim = -1) if self.use_vision else prop_flat
+        return rearrange(4. * torch.tanh(self.heightmap_head(inp) / 4.), 'b (w d) -> b w d', w = self.lidar_window, d = DIM_LIDAR)
 
-class MicroDuckStereoDaggerEnv:
+    def _control_hidden(self, prop_flat: Tensor, act_flat: Tensor, cmd: Tensor, lidar_seq: Tensor) -> Tensor:
+        h = cat((prop_flat, act_flat, cmd, self.lidar_enc(lidar_seq)), dim = -1)
+        for layer in self.net.layers[:-1]:
+            h = layer(h)
+        return h
+
+    def _encode_flat(self, x: Tensor | tuple[Tensor, ...]) -> tuple[tuple[int, ...], Tensor]:
+        x = cat(x, dim = -1) if isinstance(x, (list, tuple)) else x
+        lead, x = x.shape[:-1], x.reshape(-1, x.shape[-1])
+        obs_tot = self.obs_window * self.dim_obs_step
+        obs_w = rearrange(x[:, :obs_tot], 'b (w d) -> b w d', w = self.obs_window, d = self.dim_obs_step)
+        act_f = x[:, obs_tot : obs_tot + self.dim_act_flat]
+        if act_f.shape[-1] < self.dim_act_flat:
+            act_f = pad_right_at_dim(act_f, self.dim_act_flat - act_f.shape[-1], dim = -1)
+
+        prop_flat = self._norm_proprio(obs_w[:, :, :DIM_PROPRIO])
+        cmd = obs_w[:, -1, DIM_PROPRIO : DIM_PROPRIO + DIM_CMD]
+        lid_seq = obs_w[:, :, DIM_PROPRIO + DIM_CMD:]
+        return lead, self._control_hidden(prop_flat, act_f, cmd, lid_seq)
+
+    def latent(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
+        lead, h = self._encode_flat(x)
+        return h.reshape(*lead, self.dim_hidden)
+
+    def forward(self, x: Tensor | tuple[Tensor, ...] | dict[str, Tensor], *, return_aux: bool = False):
+        if isinstance(x, dict):
+            prop_w = x['proprio']
+            h_seq = x['lidar'] if exists(x.get('lidar')) else self.predict_heightmap(x.get('vision'), prop_w)
+            h = self._control_hidden(self._norm_proprio(prop_w), rearrange(x['past_act'], 'b w d -> b (w d)'), x['cmd'], h_seq)
+            action = self.net.layers[-1](h).tanh()
+            return (action, h_seq[:, -1]) if return_aux else action
+
+        lead, h = self._encode_flat(x)
+        return self.net.layers[-1](h).tanh().reshape(*lead, NUM_JOINTS)
+
+class RuggedPolicyRunner:
     def __init__(
         self,
-        envs: MicroDuckRuggedEnvs,
-        stereo_rig: StereoEyesRig | None,
-        obs_window: int = 6,
-        action_window: int = 3,
-        device: torch.device = torch.device('cpu')
+        actor: MicroDuckActor,
+        batch_size: int,
+        device: torch.device,
+        *,
+        noise: float = 0.,
+        p_gt: float = 0.,
+        gt_noise_sigma: float = 0.16,
     ):
-        self.envs = envs
-        self.stereo_rig = stereo_rig
+        self.actor = actor
+        self.batch_size = batch_size
         self.device = device
-        self.num_envs = envs.num_envs
-        self.teacher_obs_history = HistoryWindow(obs_window, DIM_TEACHER_OBS, pad_mode = 'replicate')
-        self.action_history = HistoryWindow(action_window, NUM_JOINTS, lag = 1, pad_mode = 'zero')
-        self._teacher_obs_cache = None
-        self._action_cache = None
+        self.noise = noise
+        self.p_gt = p_gt
+        self.gt_noise_sigma = gt_noise_sigma
 
-    @torch.no_grad()
-    def _build_obs(self) -> dict[str, np.ndarray | Tensor]:
-        st_t = as_tensor(self.envs.states, device = self.device)
-        tids_t = as_tensor(self.envs.terrain_ids, device = self.device)
-        pose_t = st_t[:, DIM_DYN : DIM_DYN + DIM_POSE]
-        cmd_t = heading_cmd_from_pose(pose_t)
-        lidar_t = self.envs.terrain_bank.query_lidar(pose_t, tids_t)
-        teacher_step = cat((st_t[:, :DIM_PROPRIO], cmd_t, lidar_t), dim = -1)
-        obs_w, self._teacher_obs_cache = self.teacher_obs_history.step(teacher_step, self._teacher_obs_cache)
-        past_act = self.action_history.read(self._action_cache)
-        teacher_feat = safe_cat(
-            (rearrange(obs_w, 'b w d -> b (w d)'), rearrange(past_act, 'b w d -> b (w d)')),
-            dim = -1,
-        )
-        obs = dict(
-            proprio = self.envs.states[:, :DIM_PROPRIO].copy(),
-            past_act = past_act.detach(),
-            cmd = cmd_t.detach(),
-            teacher_feat = teacher_feat.detach(),
-            lidar = lidar_t.detach(),
-        )
-        if exists(self.stereo_rig):
-            obs['vision'] = self.stereo_rig.render_uint8(self.envs.datas)
-        return obs
+        self.proprio_cache = self.lidar_cache = self.vis_buf = None
+        self.lidar_history = HistoryWindow(actor.lidar_window, DIM_LIDAR, pad_mode = 'replicate')
+        self.action_cache = actor.action_history.init_cache(batch_size, device = device)
+        self.vis_valid = torch.zeros(batch_size, dtype = torch.bool, device = device)
+        self.ar_noise = torch.zeros((batch_size, NUM_JOINTS), device = device)
+        self.env_use_gt = torch.zeros(batch_size, dtype = torch.bool, device = device)
+        self.env_bias = torch.zeros((batch_size, DIM_LIDAR), device = device)
+        self.resample_modes()
 
-    def reset(self):
-        self.envs.reset_all()
-        self._teacher_obs_cache = None
-        self._action_cache = self.action_history.init_cache(self.num_envs, device = self.device)
-        return self._build_obs(), {}
+    def resample_modes(self):
+        self.env_use_gt = torch.rand(self.batch_size, device = self.device) < self.p_gt
+        self.env_bias = sample_correlated_lidar_noise(self.batch_size, 0.70 * self.gt_noise_sigma, self.device)
 
-    def step(self, actions):
-        act_t = as_tensor(actions, dtype = torch.float32, device = self.device).clamp(-1., 1.)
-        self._action_cache = self.action_history.push(act_t, self._action_cache)
-        _, _, term, trunc = self.envs.step(act_t.detach().cpu().numpy(), auto_reset = True)
-        done = term | trunc
-        if done.any():
-            done_t = as_tensor(done, dtype = torch.bool, device = self.device)
-            self._teacher_obs_cache = self.teacher_obs_history.reset(self._teacher_obs_cache, done_t)
-            self._action_cache = self.action_history.reset(self._action_cache, done_t)
-        return self._build_obs(), np.zeros(self.num_envs, dtype = np.float32), term, trunc, {}
+    def _push_vision(self, stereo_u8: np.ndarray) -> Tensor:
+        v = as_tensor(stereo_u8, dtype = torch.uint8, device = self.device)
+        w = self.actor.vis_window
+        if not exists(self.vis_buf):
+            self.vis_buf = repeat(v, 'b v c h w -> b t v c h w', t = w).contiguous()
+            self.vis_valid.fill_(True)
+            return self.vis_buf
+        self.vis_buf = cat((self.vis_buf[:, 1:], v.unsqueeze(1)), dim = 1) if w > 1 else v.unsqueeze(1)
+        inv = ~self.vis_valid
+        if inv.any():
+            self.vis_buf[inv] = repeat(v[inv], 'b v c h w -> b t v c h w', t = w)
+            self.vis_valid[inv] = True
+        return self.vis_buf
 
-def make_stereo_augment_fn(noise_std: float = 0.02, brightness_jitter: float = 0.08):
-    def augment(state: dict[str, Tensor]) -> dict[str, Tensor]:
-        if 'vision' not in state:
-            return state
-        vis = state['vision']
-        v = vis.float() * (1. / 255.) if vis.dtype == torch.uint8 else vis.float()
-        if brightness_jitter > 0.:
-            b_shape = (v.shape[0], 1, 1, 1, 1, 1)
-            scale = 1. + torch.empty(b_shape, device = v.device).uniform_(-brightness_jitter, brightness_jitter)
-            shift = torch.empty(b_shape, device = v.device).uniform_(-0.5 * brightness_jitter, 0.5 * brightness_jitter)
-            v = v * scale + shift
-        if noise_std > 0.:
-            v = v + torch.randn_like(v) * noise_std
-        return {**state, 'vision': v.clamp_(0., 1.)}
-    return augment
+    def __call__(
+        self,
+        state: Tensor,
+        lidar_gt: Tensor | None = None,
+        stereo_u8: np.ndarray | None = None,
+        *,
+        random: bool = False,
+        use_gt: bool = False,
+        return_aux: bool = False,
+    ):
+        pose = state[..., DIM_DYN : DIM_DYN + DIM_POSE]
+        cmd = heading_cmd_from_pose(pose)
+        prop_w, self.proprio_cache = self.actor.proprio_history.step(state[..., :DIM_PROPRIO], self.proprio_cache)
+        lid_w, self.lidar_cache = self.lidar_history.step(lidar_gt, self.lidar_cache) if exists(lidar_gt) else (None, self.lidar_cache)
+        past_act = self.actor.action_history.read(self.action_cache)
+        vis_w = self._push_vision(stereo_u8) if (self.actor.use_vision and exists(stereo_u8)) else None
+
+        if random or self.noise > 0.:
+            rho = 0.90 if random else 0.85
+            self.ar_noise = rho * self.ar_noise + math.sqrt(1. - rho * rho) * torch.randn_like(self.ar_noise)
+
+        if random:
+            action, aux = (self.ar_noise * 0.50).clamp(-1., 1.), None
+        else:
+            if not self.actor.has_perception or use_gt:
+                h_seq = lid_w
+            elif self.p_gt <= 0. or not self.env_use_gt.any():
+                h_seq = self.actor.predict_heightmap(vis_w, prop_w)
+            else:
+                noisy_gt = add_lidar_noise(lid_w, self.env_bias, 0.40 * self.gt_noise_sigma)
+                h_seq = noisy_gt if self.env_use_gt.all() else torch.where(
+                    self.env_use_gt[:, None, None], noisy_gt, self.actor.predict_heightmap(vis_w, prop_w)
+                )
+
+            action = self.actor(dict(proprio = prop_w, past_act = past_act, cmd = cmd, lidar = h_seq))
+            aux = h_seq[:, -1] if (return_aux and self.actor.has_perception and not use_gt) else None
+            if self.noise > 0.:
+                action = (action + self.ar_noise * self.noise).clamp(-1., 1.)
+
+        self.action_cache = self.actor.action_history.push(action, self.action_cache)
+        return (action, aux) if return_aux else action
+
+    def reset(self, done: Tensor):
+        self.proprio_cache = self.actor.proprio_history.reset(self.proprio_cache, done)
+        self.lidar_cache = self.lidar_history.reset(self.lidar_cache, done)
+        self.action_cache = self.actor.action_history.reset(self.action_cache, done)
+        self.vis_valid[done] = False
+        self.ar_noise[done] = 0.
+        if done.any() and self.actor.has_perception:
+            n_done = int(done.sum().item())
+            self.env_use_gt[done] = torch.rand(n_done, device = self.device) < self.p_gt
+            self.env_bias[done] = sample_correlated_lidar_noise(n_done, 0.70 * self.gt_noise_sigma, self.device)
 
 # evaluation, rendering & plots
 
@@ -1420,7 +1457,7 @@ def evaluate_policy(
     *,
     eval_specs: list[tuple[str, float, int]] | None = None,
     horizon: int = 400,
-    teacher_for_diag: MicroDuckLidarActor | None = None,
+    use_gt_diag: bool = False,
     render_path: Path | None = None,
     render_env_idx: int = 8,
     render_title: str = '',
@@ -1436,26 +1473,20 @@ def evaluate_policy(
     should_render = exists(render_path)
     r_idx = min(render_env_idx, n - 1)
 
-    use_stereo = (policy_kind == 'stereo' and getattr(model_obj, 'use_vision', False))
+    use_stereo = (policy_kind != 'flat_skill' and not use_gt_diag and getattr(model_obj, 'use_vision', False))
     stereo_rig = StereoEyesRig(envs.models) if (use_stereo or should_render) else None
 
-    if policy_kind == 'lidar':
-        pol = LidarDeployPolicy(model_obj, envs.terrain_bank, n, device)
-    elif policy_kind == 'stereo':
-        pol = StereoDeployPolicy(model_obj, n, device)
-    elif policy_kind == 'flat_skill':
-        obs_cache, act_cache = None, model_obj.action_history.init_cache(n, device = device)
+    if policy_kind == 'flat_skill':
+        runner, obs_cache, act_cache = None, None, model_obj.action_history.init_cache(n, device = device)
     else:
-        raise ValueError(f'unknown policy_kind: {policy_kind}')
-
-    t_obs_cache = None
-    t_act_cache = teacher_for_diag.action_history.init_cache(n, device = device) if exists(teacher_for_diag) else None
+        runner = RuggedPolicyRunner(model_obj, n, device)
 
     alive = np.ones(n, dtype = bool)
     surv, x_end, z_max = np.zeros(n, dtype = np.int64), np.zeros(n), np.zeros(n)
     strikes, air_run, peak_clr = np.zeros((n, NUM_FEET), dtype = np.int64), np.zeros((n, NUM_FEET), dtype = np.int64), np.zeros((n, NUM_FEET))
     prev_c = envs.contacts > 0.5
-    swing_ms, clear_mm, flats, da_sq, act_mse_list, lidar_mm_list = [], [], [], [], [], []
+    swing_ms, clear_mm, flats, da_sq = [], [], [], []
+    lidar_all_mm, lidar_ahead_mm, lidar_under_mm = [], [], []
     eval_ns, eval_act, eval_alive, frames = [], [], [], []
     prev_act = None
 
@@ -1472,14 +1503,12 @@ def evaluate_policy(
             st_t = as_tensor(envs.states, device = device)
             pose_t = st_t[:, DIM_DYN : DIM_DYN + DIM_POSE]
             cmd_t = heading_cmd_from_pose(pose_t)
+            lidar_gt = envs.terrain_bank.query_lidar(pose_t, tids_t)
             stereo_u8 = stereo_rig.render_uint8(envs.datas) if (use_stereo or should_render) else None
             pred_lidar = None
 
-            if policy_kind == 'lidar':
-                act_t = pol(st_t, tids_t)
-            elif policy_kind == 'stereo':
-                out = pol(st_t[:, :DIM_PROPRIO], cmd_t, stereo_u8 if use_stereo else None, return_aux = exists(model_obj.aux_lidar_head))
-                act_t, pred_lidar = out if isinstance(out, tuple) else (out, None)
+            if exists(runner):
+                act_t, pred_lidar = runner(st_t, lidar_gt, stereo_u8 if use_stereo else None, use_gt = use_gt_diag, return_aux = True)
             else:
                 cmd4 = torch.zeros((n, 4), device = device)
                 cmd4[:, 0], cmd4[:, 2] = 0.85, (cmd_t[:, 0] / 0.90).clamp(-1., 1.)
@@ -1491,16 +1520,11 @@ def evaluate_policy(
 
             actions = act_t.cpu().numpy()
 
-            if exists(teacher_for_diag):
-                lidar_gt = envs.terrain_bank.query_lidar(pose_t, tids_t)
-                t_obs_w, t_obs_cache = teacher_for_diag.obs_history.step(cat((st_t[:, :DIM_PROPRIO], cmd_t, lidar_gt), dim = -1), t_obs_cache)
-                t_feat = safe_cat((rearrange(t_obs_w, 'b w d -> b (w d)'), rearrange(teacher_for_diag.action_history.read(t_act_cache), 'b w d -> b (w d)')), dim = -1)
-                with temp_eval(teacher_for_diag):
-                    t_act = teacher_for_diag(t_feat).cpu().numpy()
-                act_mse_list.append(float(np.mean((actions[step_alive] - t_act[step_alive]) ** 2)))
-                t_act_cache = teacher_for_diag.action_history.push(act_t, t_act_cache)
-                if exists(pred_lidar):
-                    lidar_mm_list.append(float(((pred_lidar - lidar_gt).abs() * HEIGHT_SCALE * 1000.).cpu().numpy()[step_alive].mean()))
+            if exists(pred_lidar):
+                err_grid = ((pred_lidar - lidar_gt).abs() * HEIGHT_SCALE * 1000.).reshape(n, LIDAR_NX, LIDAR_NY).cpu().numpy()[step_alive]
+                lidar_all_mm.append(float(err_grid.mean()))
+                lidar_under_mm.append(float(err_grid[:, :4, :].mean()))
+                lidar_ahead_mm.append(float(err_grid[:, 4:, :].mean()))
 
             if exists(prev_act):
                 da_sq.append(float(np.mean((actions[step_alive] - prev_act[step_alive]) ** 2)))
@@ -1520,7 +1544,7 @@ def evaluate_policy(
                     lid_r = pred_lidar[r_idx].cpu().numpy()
                     map_label = 'STEREO 3D MAP'
                 else:
-                    lid_r = envs.terrain_bank.query_lidar(pose_t[r_idx : r_idx + 1], tids_t[r_idx : r_idx + 1])[0].cpu().numpy()
+                    lid_r = lidar_gt[r_idx].cpu().numpy()
                     map_label = 'LIDAR MAP (GT)' if policy_kind != 'lidar' else 'LIDAR MAP'
                 frames.append(compose_eval_frame(
                     renderer.render().copy(),
@@ -1582,26 +1606,29 @@ def evaluate_policy(
         ev_da_rms = round(float(math.sqrt(np.mean(da_sq))), 3) if da_sq else 0.,
         by_kind = by_kind,
     )
-    if act_mse_list:
-        res['ev_act_mse'] = round(float(np.mean(act_mse_list)), 5)
-    if lidar_mm_list:
-        res['ev_lidar_mae_mm'] = round(float(np.mean(lidar_mm_list)), 2)
+    if lidar_all_mm:
+        res['ev_lidar_mae_mm'] = round(float(np.mean(lidar_all_mm)), 2)
+        res['ev_lidar_ahead_mm'] = round(float(np.mean(lidar_ahead_mm)), 2)
+        res['ev_lidar_under_mm'] = round(float(np.mean(lidar_under_mm)), 2)
     if return_per_env:
         res['per_env'] = [dict(spec = specs[i], surv = float(surv[i] / horizon), x = float(x_end[i]), max_h_cm = float(z_max[i] * 100.)) for i in range(n)]
     return res
 
 def format_eval(ev: dict) -> str:
     bk = ' '.join(f'{k[:2]}:{v["x"]:+.2f}m({v["surv"]*100:.0f}%)' for k, v in ev.get('by_kind', {}).items())
-    extra = (f' | mse {ev["ev_act_mse"]:.4f}' if 'ev_act_mse' in ev else '') + (f' | lid_e {ev["ev_lidar_mae_mm"]:.1f}mm' if 'ev_lidar_mae_mm' in ev else '')
+    extra = f' | lid_e {ev["ev_lidar_mae_mm"]:.1f}mm' if 'ev_lidar_mae_mm' in ev else ''
     return f'ret {ev["ev_return"]:6.1f} | x {ev["ev_x"]:+.2f}m | v {ev["ev_speed"]:.3f} | surv {ev["ev_survival"]*100:4.0f}% | clr {ev["ev_clear_mm"]:4.1f}mm | h_max {ev["ev_max_h_cm"]:4.1f}cm{extra} | [{bk}]'
 
-def save_teacher_plot(history: list[dict], out_path: Path):
+def save_training_plot(history: list[dict], out_path: Path, title: str):
     if len(history) < 2:
         return
     xs = [h['env_steps'] / 1000. for h in history]
     fig, axes = plt.subplots(2, 3, figsize = (14.5, 7.6), dpi = 150)
 
-    axes[0, 0].plot(xs, [h['ev_return'] for h in history], '-o', ms = 3, color = '#1f77b4')
+    axes[0, 0].plot(xs, [h['ev_return'] for h in history], '-o', ms = 3, color = '#1f77b4', label = 'Actor')
+    if 'gt_diag_return' in history[-1]:
+        axes[0, 0].plot(xs, [h.get('gt_diag_return', float('nan')) for h in history], '--', lw = 1.3, alpha = 0.7, color = '#9467bd', label = 'GT-LiDAR diag')
+        axes[0, 0].legend(fontsize = 7.5)
     axes[0, 0].set(title = 'Held-Out Rugged Return', xlabel = 'Env steps (k)', ylabel = 'Return')
 
     axes[0, 1].plot(xs, [h['ev_x'] for h in history], '-o', ms = 3, color = '#2a9d8f', label = 'Mean x')
@@ -1620,84 +1647,70 @@ def save_teacher_plot(history: list[dict], out_path: Path):
     axes[1, 0].set(title = 'Clearance & Elevation Climbed', xlabel = 'Env steps (k)', ylabel = 'mm')
     axes[1, 0].legend(fontsize = 7.5)
 
-    axes[1, 1].plot(xs, [h['wm_loss'] for h in history], '-o', ms = 3, color = '#1f77b4', label = 'WM rollout loss')
-    axes[1, 1].set(title = 'Terrain WorldModel Loss', xlabel = 'Env steps (k)', ylabel = 'Loss')
+    if 'ev_lidar_mae_mm' in history[-1]:
+        axes[1, 1].plot(xs, [h.get('ev_lidar_mae_mm', float('nan')) for h in history], '-o', ms = 3, color = '#2ca02c', label = 'Eval MAE (all)')
+        if 'ev_lidar_ahead_mm' in history[-1]:
+            axes[1, 1].plot(xs, [h.get('ev_lidar_ahead_mm', float('nan')) for h in history], '--', lw = 1.2, color = '#ff7f0e', label = 'Ahead (x>=10cm)')
+            axes[1, 1].plot(xs, [h.get('ev_lidar_under_mm', float('nan')) for h in history], ':', lw = 1.2, color = '#1f77b4', label = 'Underfoot')
+        axes[1, 1].set(title = 'Heightmap Reconstruction Error (L_rec)', xlabel = 'Env steps (k)', ylabel = 'MAE (mm)')
+    else:
+        axes[1, 1].plot(xs, [h['wm_loss'] for h in history], '-o', ms = 3, color = '#1f77b4', label = 'WM rollout loss')
+        axes[1, 1].set(title = 'Terrain WorldModel Loss', xlabel = 'Env steps (k)', ylabel = 'Loss')
     axes[1, 1].legend(fontsize = 7.5)
 
     axes[1, 2].plot(xs, [h.get('level', 1.) * 100. for h in history], '-o', ms = 3, color = '#9b5de5', label = 'Difficulty %')
-    if 'contact_foot_acc' in history[-1]:
-        axes[1, 2].plot(xs, [h.get('contact_foot_acc', 0.) * 100. for h in history], '--s', ms = 2.5, color = '#2a9d8f', label = 'Contact Aux Acc %')
+    if 'p_gt' in history[-1]:
+        axes[1, 2].plot(xs, [h.get('p_gt', 0.) * 100. for h in history], ':', lw = 1.5, color = '#e76f51', label = 'Sensing p_gt %')
+    if any('contact_foot_acc' in h for h in history):
+        axes[1, 2].plot(xs, [h.get('contact_foot_acc', float('nan')) * 100. for h in history], '--s', ms = 2.5, color = '#2a9d8f', label = 'Contact Aux Acc %')
     axes[1, 2].set(title = 'Curriculum & Contact Aux Acc', xlabel = 'Env steps (k)', ylabel = '%', ylim = (-5, 105))
     axes[1, 2].legend(fontsize = 7.5)
 
     for ax in axes.flat:
         ax.grid(alpha = 0.3)
-    fig.suptitle('SuperMimic Rugged Terrain MicroDuck — Pure WM-BPTT LiDAR Teacher', fontsize = 12, fontweight = 'bold')
-    fig.tight_layout()
-    fig.savefig(out_path, bbox_inches = 'tight')
-    plt.close(fig)
-
-def save_dagger_plot(history: list[dict], teacher_ev: dict, out_path: Path, title: str):
-    if len(history) < 2:
-        return
-    xs = [h['env_steps'] / 1000. for h in history]
-    fig, axes = plt.subplots(2, 2, figsize = (11.5, 7.2), dpi = 150)
-
-    for ax, (key, ylabel, ptitle, scale) in zip(axes.flat[:3], (
-        ('ev_return', 'Return', 'Held-Out Rugged Return', 1.),
-        ('ev_x', 'Meters (8s)', 'Forward Distance (10 Unseen Terrains)', 1.),
-        ('ev_survival', 'Survival %', 'Survival %', 100.),
-    )):
-        ax.plot(xs, [h[key] * scale for h in history], '-o', ms = 3.2, lw = 2., color = '#17becf', label = 'Student')
-        if key in teacher_ev:
-            ax.axhline(teacher_ev[key] * scale, ls = '--', lw = 1.6, color = '#9467bd', label = f'LiDAR Teacher ({teacher_ev[key]*scale:.2f})')
-        ax.set(title = ptitle, xlabel = 'DAgger Env Steps (k)', ylabel = ylabel)
-        if key == 'ev_survival':
-            ax.set_ylim(-5, 105)
-        ax.grid(alpha = 0.3)
-        ax.legend(fontsize = 8)
-
-    ax = axes[1, 1]
-    ax.plot(xs, [h.get('ev_act_mse', float('nan')) for h in history], '-o', ms = 3., color = '#ff7f0e', label = 'Action MSE')
-    if 'ev_lidar_mae_mm' in history[-1]:
-        ax2 = ax.twinx()
-        ax2.plot(xs, [h.get('ev_lidar_mae_mm', float('nan')) for h in history], '--s', ms = 2.6, color = '#2ca02c', label = 'Stereo LiDAR MAE (mm)')
-        ax2.set_ylabel('Stereo LiDAR MAE (mm)', color = '#2ca02c')
-        ax2.legend(loc = 'upper right', fontsize = 8)
-    ax.set(title = 'Imitation MSE & Stereo Terrain Error', xlabel = 'DAgger Env Steps (k)', ylabel = 'Action MSE')
-    ax.grid(alpha = 0.3)
-    ax.legend(loc = 'upper left', fontsize = 8)
-
     fig.suptitle(title, fontsize = 12, fontweight = 'bold')
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches = 'tight')
     plt.close(fig)
 
-# training: stage 1 (pure SuperMimic LiDAR teacher)
+# single-stage training (asymmetric stereo/blind when vision/blind enabled, or ground-truth LiDAR)
 
-def train_teacher(
+def train(
+    use_vision: bool = True,
+    blind: bool = False,
     out_dir: str = './results_microduck_rugged',
     seed: int = 42,
-    num_iterations: int = 260,
+    num_iterations: int = 480,
     num_envs: int = 16,
     horizon: int = 400,
     wm_horizon: int = 12,
     imag_horizon: int = 20,
     batch_size: int = 256,
+    vis_batch_size: int = 128,
     warmup_steps: int = 300,
     warmup_wm_updates: int = 240,
+    warmup_vis_updates: int = 150,
     collect_steps: int = 32,
     wm_updates: int = 10,
     policy_updates: int = 4,
     critic_updates: int = 4,
+    vis_updates: int = 4,
     obs_window: int = 6,
     action_window: int = 3,
     lidar_window: int = 2,
+    vis_window: int = 2,
     wm_weight_decay: float = 1e-2,
     actor_lr: float = 3e-4,
+    vis_lr: float = 5e-4,
+    rec_joint_weight: float = 2.0,
+    bptt_vis_grad_scale: float = 0.25,
+    min_noise_sigma: float = 0.16,
+    gt_start: float = 0.80,
+    gt_anneal_iters: int = 110,
     risk_aversion: float = 0.5,
     curriculum_ramp_iters: int = 90,
     curriculum_refresh_every: int = 20,
+    refresh_at_max_mult: int = 1,
     random_x_spawn_prob: float = 0.65,
     use_contact_aux: bool = True,
     contact_aux_weight: float = 0.45,
@@ -1715,7 +1728,9 @@ def train_teacher(
     out_path = Path(out_dir)
     out_path.mkdir(parents = True, exist_ok = True)
 
-    init_level = 1.0 if exists(resume_from) else (0.25 if curriculum_ramp_iters > 0 else 1.0)
+    mode = 'blind' if blind else ('stereo' if use_vision else 'lidar')
+    init_level = 1.0 if exists(resume_from) else (0.30 if curriculum_ramp_iters > 0 else 1.0)
+
     train_envs = MicroDuckRuggedEnvs(
         default_train_specs(num_envs, init_level, seed * 100),
         horizon = horizon,
@@ -1725,15 +1740,36 @@ def train_teacher(
     )
     eval_specs = default_eval_specs(1.0)
 
-    actor = MicroDuckLidarActor(obs_window = obs_window, action_window = action_window, lidar_window = lidar_window).to(dev)
+    actor = MicroDuckActor(
+        perception = mode,
+        obs_window = obs_window,
+        action_window = action_window,
+        lidar_window = lidar_window,
+        vis_window = vis_window,
+    ).to(dev)
+    asymmetric, use_stereo = actor.has_perception, actor.use_vision
+    stereo_rig = StereoEyesRig(train_envs.models) if use_stereo else None
+
     ema_actor = EMA(actor, beta = 0.98, include_online_model = False, update_after_step = 0, update_every = 1).to(dev)
     world_model = TerrainWorldModel(train_envs.terrain_bank).to(dev)
     critic = TerrainCritic(train_envs.terrain_bank, world_model.state_normalizer).to(dev)
     reward_fn = RuggedMicroDuckReward(train_envs.terrain_bank).to(dev)
 
+    # asymmetric WM-BPTT bridge: step 0 uses predicted h_hat (with grads); steps 1..H-1 use GT + correlated stereo noise
+    imag_ctx = dict(step = 0, h0 = None, bias = None, step_sigma = 0.06)
+
     def state_to_obs(s: Tensor, sim_ctx: Tensor | None) -> Tensor:
         pose = s[..., DIM_DYN : DIM_DYN + DIM_POSE]
-        return cat((s[..., :DIM_PROPRIO], heading_cmd_from_pose(pose), train_envs.terrain_bank.query_lidar(pose, sim_ctx)), dim = -1)
+        cmd = heading_cmd_from_pose(pose)
+        step = imag_ctx['step']
+        imag_ctx['step'] = step + 1
+        if asymmetric and step == 0 and exists(imag_ctx['h0']) and s.ndim == 2:
+            h = imag_ctx['h0']
+        else:
+            h = train_envs.terrain_bank.query_lidar(pose, sim_ctx)
+            if asymmetric and exists(imag_ctx['bias']) and s.ndim == 2:
+                h = add_lidar_noise(h, imag_ctx['bias'], imag_ctx['step_sigma'])
+        return cat((s[..., :DIM_PROPRIO], cmd, h), dim = -1)
 
     supermimic = SuperMimic(
         actor = actor,
@@ -1756,7 +1792,9 @@ def train_teacher(
     supermimic.ema_critic.ema_model.terrain_bank = train_envs.terrain_bank
     supermimic.ema_critic.ema_model.inner.state_normalizer = world_model.state_normalizer
 
-    history, total_steps = [], 0
+    history, total_steps, best_score = [], 0, -float('inf')
+    ema_h_rms = 0.16
+
     if exists(resume_from):
         ck = torch.load(resume_from, map_location = dev, weights_only = False)
         actor.load_state_dict(ck['actor'])
@@ -1771,21 +1809,23 @@ def train_teacher(
         if 'history' in ck:
             history = list(ck['history'])
             total_steps = int(history[-1]['env_steps']) if history else 0
-        print(f'[SuperMimic Rugged] resumed from {resume_from} (env_steps={total_steps})', flush = True)
+        print(f'[SuperMimic Rugged {mode}] resumed from {resume_from} (env_steps={total_steps})', flush = True)
 
-    buffer = StreamReplayBuffer(
-        num_streams = num_envs,
-        capacity = 220_000,
-        fields = dict(
-            state = ('float', DIM_STATE),
-            action = ('float', NUM_JOINTS),
-            next_state = ('float', DIM_STATE),
-            contacts = ('float', NUM_FEET),
-            terminal = 'float',
-            sim_context = ('float', 1),
-            is_real = ('bool', (), False),
-        ),
+    buf_fields = dict(
+        state = ('float', DIM_STATE),
+        action = ('float', NUM_JOINTS),
+        next_state = ('float', DIM_STATE),
+        contacts = ('float', NUM_FEET),
+        terminal = 'float',
+        sim_context = ('float', 1),
+        is_real = ('bool', (), False),
     )
+    if asymmetric:
+        buf_fields['lidar'] = ('float', DIM_LIDAR)
+    if use_stereo:
+        buf_fields['vision'] = ('uint8', (2, STEREO_C, STEREO_H, STEREO_W))
+
+    buffer = StreamReplayBuffer(num_streams = num_envs, capacity = 160_000 if use_stereo else 220_000, fields = buf_fields)
     real_only = dict(is_real = True)
     recent_mix = [(0.55, dict(max_age = 45_000)), (0.45, dict())]
     wm_fit_kwargs = dict(
@@ -1802,11 +1842,19 @@ def train_teacher(
         lr_end = 5e-5,
         total_steps = warmup_wm_updates + max(1, num_iterations) * wm_updates,
     )
-    actor_opt = AdamW(actor.parameters(), lr = actor_lr, betas = (0.9, 0.95), weight_decay = 1e-5)
-    actor_sched = CosineAnnealingLR(actor_opt, T_max = max(1, num_iterations * policy_updates), eta_min = actor_lr * 0.1)
+
+    policy_params = actor.policy_parameters()
+    policy_opt = AdamW(policy_params, lr = actor_lr, betas = (0.9, 0.95), weight_decay = 1e-5)
+    policy_sched = CosineAnnealingLR(policy_opt, T_max = max(1, num_iterations * policy_updates), eta_min = actor_lr * 0.1)
+
+    perc_params = actor.perception_parameters()
+    total_vis_steps = warmup_vis_updates + max(1, num_iterations) * (policy_updates + vis_updates)
+    vis_opt = AdamW(perc_params, lr = vis_lr, weight_decay = 1e-4) if asymmetric else None
+    vis_sched = CosineAnnealingLR(vis_opt, T_max = max(1, total_vis_steps), eta_min = vis_lr * 0.1) if asymmetric else None
+
     critic_opt = AdamW(critic.parameters(), lr = 3e-4, weight_decay = 1e-5)
-    deploy = LidarDeployPolicy(actor, train_envs.terrain_bank, num_envs, dev, noise = 0.18)
-    seed_horizon = max(obs_window, action_window + 1)
+    runner = RuggedPolicyRunner(actor, num_envs, dev, noise = 0.18)
+    seed_horizon = max(obs_window, action_window + 1, vis_window if use_stereo else 1, lidar_window)
 
     contact_head = contact_opt = contact_stats = None
     if use_contact_aux:
@@ -1819,24 +1867,29 @@ def train_teacher(
         ).to(dev)
         contact_opt = AdamW(contact_head.parameters(), lr = 3e-4, weight_decay = 0.)
 
-    best_score = -float('inf')
     t0 = time.perf_counter()
-    ckpt_path = out_path / 'teacher_lidar_best.pt'
-    last_path = out_path / 'teacher_lidar_last.pt'
+    ckpt_path = out_path / f'actor_{mode}_best.pt'
+    last_path = out_path / f'actor_{mode}_last.pt'
 
-    def collect(n_steps: int, *, random: bool = False, noise: float = 0.16):
+    def cur_noise_sigma() -> float:
+        return max(min_noise_sigma, min(0.26, 0.95 * ema_h_rms))
+
+    def collect(n_steps: int, *, random: bool = False, noise: float = 0.16, p_gt: float = 0.):
         nonlocal total_steps
-        deploy.noise = noise
+        runner.noise, runner.p_gt, runner.gt_noise_sigma = noise, p_gt, cur_noise_sigma()
         tids_t = as_tensor(train_envs.terrain_ids, device = dev)
         with temp_eval(actor), torch.no_grad():
             for _ in range(n_steps):
                 cur_s = train_envs.states.copy()
-                act_np = deploy(as_tensor(cur_s, device = dev), tids_t, random = random).cpu().numpy()
+                st_t = as_tensor(cur_s, device = dev)
+                lidar_t = train_envs.terrain_bank.query_lidar(st_t[:, DIM_DYN : DIM_DYN + DIM_POSE], tids_t)
+                lidar_np = lidar_t.cpu().numpy() if asymmetric else None
+                stereo_u8 = stereo_rig.render_uint8(train_envs.datas) if use_stereo else None
+                act_np = runner(st_t, lidar_t, stereo_u8, random = random).cpu().numpy()
                 next_s, next_c, term, trunc = train_envs.step(act_np, auto_reset = True)
                 done = term | trunc
                 for i in range(num_envs):
-                    buffer.store_step(
-                        i,
+                    step_kw = dict(
                         state = cur_s[i],
                         action = act_np[i],
                         next_state = next_s[i],
@@ -1844,24 +1897,61 @@ def train_teacher(
                         terminal = float(term[i]),
                         sim_context = train_envs.terrain_ids[i],
                         is_real = True,
+                        **({'lidar': lidar_np[i]} if asymmetric else {}),
+                        **({'vision': stereo_u8[i]} if use_stereo else {}),
                     )
+                    buffer.store_step(i, **step_kw)
                     if done[i]:
                         buffer.end_episode(i)
                 total_steps += num_envs
                 if done.any():
-                    deploy.reset(as_tensor(done, device = dev))
+                    runner.reset(as_tensor(done, device = dev))
+
+    def step_perception(n_updates: int) -> dict[str, float]:
+        nonlocal ema_h_rms
+        last_info = dict(loss = 0., mae_mm = 0., rms = ema_h_rms)
+        if not asymmetric or n_updates <= 0:
+            return last_info
+        actor.train()
+        fields = ('state', 'lidar') + (('vision',) if use_stereo else ())
+        for _ in range(n_updates):
+            try:
+                vb = buffer.sample(
+                    vis_batch_size,
+                    horizon = seed_horizon,
+                    filter_fields = real_only,
+                    window_filter_mode = 'all',
+                    to_named_tuple = fields,
+                    device = dev,
+                    mixture = recent_mix,
+                )
+            except ValueError:
+                break
+            prop_w = vb.state[:, -obs_window:, :DIM_PROPRIO]
+            vis_w = augment_stereo(vb.vision[:, -vis_window:]) if use_stereo else None
+            loss_rec, last_info = long_heightmap_loss(actor.predict_heightmap(vis_w, prop_w), vb.lidar[:, -lidar_window:])
+            ema_h_rms = 0.95 * ema_h_rms + 0.05 * last_info['rms']
+
+            vis_opt.zero_grad(set_to_none = True)
+            loss_rec.backward()
+            clip_grad_norm_(perc_params, 1.)
+            vis_opt.step()
+            if vis_sched.last_epoch < total_vis_steps:
+                vis_sched.step()
+            ema_actor.update()
+        return last_info
 
     def step_contact_aux():
         if not exists(contact_head):
             return None
-
         t0_idx = seed_horizon - 1
-        seq_len = seed_horizon - 1 + contact_head.horizon
+        seq_len = t0_idx + contact_head.horizon
         last_st = None
-
         for mod in (actor, critic, contact_head):
             mod.train()
 
+        sigma = cur_noise_sigma()
+        fields = ('state', 'action', 'contacts', 'sim_context') + (('lidar',) if asymmetric else ())
         for _ in range(contact_aux_updates):
             try:
                 sb = buffer.sample(
@@ -1869,46 +1959,54 @@ def train_teacher(
                     horizon = seq_len,
                     filter_fields = real_only,
                     window_filter_mode = 'all',
-                    to_named_tuple = ('state', 'action', 'contacts', 'sim_context'),
+                    to_named_tuple = fields,
                     device = dev,
                     mixture = recent_mix,
                 )
             except ValueError:
                 return last_st
 
-            a_loss, c_loss, last_st = contact_head.actor_critic_losses(
-                supermimic,
-                sb.state,
-                sb.action,
-                sb.contacts,
-                sim_context = sb.sim_context[:, 0],
-                t0 = t0_idx,
-            )
+            if asymmetric:
+                s_win = sb.state[:, :t0_idx + 1]
+                bias = sample_correlated_lidar_noise(s_win.shape[0], 0.65 * sigma, dev)
+                lid_noisy = add_lidar_noise(sb.lidar[:, :t0_idx + 1], bias, 0.35 * sigma)
+                cmd_win = heading_cmd_from_pose(s_win[..., DIM_DYN : DIM_DYN + DIM_POSE])
+                obs_w = cat((s_win[..., :DIM_PROPRIO], cmd_win, lid_noisy), dim = -1)[:, -obs_window:]
+                past_act = sb.action[:, t0_idx - action_window : t0_idx]
+                actor_lat = actor.latent((rearrange(obs_w, 'b w d -> b (w d)'), rearrange(past_act, 'b w d -> b (w d)')))
+                critic_lat = critic.latent(s_win[:, -1], None, sb.sim_context[:, t0_idx])
+                targets, mask = contact_head.targets(sb.contacts[:, t0_idx : t0_idx + contact_head.horizon])
+                a_loss, last_st = contact_head(actor_lat, sb.action[:, t0_idx], targets = targets, mask = mask, return_stats = True)
+                c_loss = contact_head(critic_lat, targets = targets, mask = mask, critic = True)
+            else:
+                a_loss, c_loss, last_st = contact_head.actor_critic_losses(
+                    supermimic, sb.state, sb.action, sb.contacts, sim_context = sb.sim_context[:, 0], t0 = t0_idx,
+                )
 
-            for opt in (actor_opt, critic_opt, contact_opt):
+            for opt in (policy_opt, critic_opt, contact_opt):
                 opt.zero_grad(set_to_none = True)
-
             (contact_aux_weight * (a_loss + c_loss)).backward()
-
-            for mod in (actor, critic, contact_head):
-                clip_grad_norm_(mod.parameters(), 0.5)
-
-            for opt in (actor_opt, critic_opt, contact_opt):
+            for params in (policy_params, critic.parameters(), contact_head.parameters()):
+                clip_grad_norm_(params, 0.5)
+            for opt in (policy_opt, critic_opt, contact_opt):
                 opt.step()
                 opt.zero_grad(set_to_none = True)
 
         return last_st
 
-    def save_teacher(path: Path, eval_actor: Module, extra: dict = dict()):
+    def save_ckpt(path: Path, eval_actor: Module, extra: dict = dict()):
         torch.save(
             dict(
+                mode = mode,
                 actor = eval_actor.state_dict(),
                 critic = critic.state_dict(),
                 world_model = world_model.state_dict(),
                 config = dict(
+                    perception = mode,
                     obs_window = obs_window,
                     action_window = action_window,
                     lidar_window = lidar_window,
+                    vis_window = vis_window,
                 ),
                 history = history,
                 **extra,
@@ -1916,53 +2014,90 @@ def train_teacher(
             path,
         )
 
-    def eval_and_log(it: int, cur_level: float, wm_loss: float):
+    plot_title = {
+        'stereo': 'Asymmetric SuperMimic Rugged MicroDuck — Single-Stage Stereo RGB (LoNG L_rec)',
+        'blind': 'Asymmetric SuperMimic Rugged MicroDuck — Single-Stage Blind (Proprio Only)',
+        'lidar': 'SuperMimic Rugged MicroDuck — Ground-Truth Local LiDAR Actor & Critic',
+    }[mode]
+
+    def eval_and_log(it: int, cur_level: float, p_gt: float, wm_loss: float, rec_info: dict[str, float]):
         nonlocal best_score
-        ev = evaluate_policy('lidar', ema_actor.ema_model, dev, eval_specs = eval_specs, horizon = horizon)
+        ev = evaluate_policy('stereo' if asymmetric else 'lidar', ema_actor.ema_model, dev, eval_specs = eval_specs, horizon = horizon)
+        ev_gt = evaluate_policy('stereo', ema_actor.ema_model, dev, eval_specs = eval_specs, horizon = horizon, use_gt_diag = True) if asymmetric else None
         elapsed = time.perf_counter() - t0
         c_extra = dict(contact_foot_acc = round(contact_stats.foot_acc, 4)) if exists(contact_stats) else dict()
         c_str = f'c_acc {contact_stats.foot_acc*100:4.1f}% | ' if exists(contact_stats) else ''
-        history.append(dict(iter = it, env_steps = total_steps, elapsed_s = round(elapsed, 1), level = round(cur_level, 2), wm_loss = round(wm_loss, 5), **c_extra, **ev))
-        print(f'[SuperMimic Rugged] it {it:3d}/{num_iterations} (lvl {cur_level:.2f}) | steps {total_steps:6d} | wm {wm_loss:.4f} | {c_str}{format_eval(ev)} | {elapsed:5.1f}s', flush = True)
+        asym_extra = dict(
+            p_gt = round(p_gt, 2),
+            rec_loss = round(rec_info['loss'], 5),
+            train_mae_mm = round(rec_info['mae_mm'], 2),
+            gt_diag_return = ev_gt['ev_return'],
+            gt_diag_x = ev_gt['ev_x'],
+            gt_diag_surv = ev_gt['ev_survival'],
+        ) if asymmetric else dict()
+        history.append(dict(mode = mode, iter = it, env_steps = total_steps, elapsed_s = round(elapsed, 1), level = round(cur_level, 2), wm_loss = round(wm_loss, 5), **c_extra, **asym_extra, **ev))
+        asym_str = f' | pgt {p_gt:.2f} | rec {rec_info["mae_mm"]:4.1f}mm' if asymmetric else ''
+        gt_str = f' | [GTdiag ret {ev_gt["ev_return"]:5.1f} x {ev_gt["ev_x"]:+.2f} surv {ev_gt["ev_survival"]*100:3.0f}%]' if exists(ev_gt) else ''
+        print(f'[SuperMimic Rugged {mode}] it {it:3d}/{num_iterations} (lvl {cur_level:.2f}{asym_str}) | steps {total_steps:6d} | wm {wm_loss:.4f} | {c_str}{format_eval(ev)}{gt_str} | {elapsed:5.1f}s', flush = True)
         if rugged_score(ev) > best_score:
             best_score = rugged_score(ev)
-            save_teacher(ckpt_path, ema_actor.ema_model, extra = dict(best = ev))
-        save_teacher(last_path, ema_actor.ema_model)
-        save_teacher_plot(history, out_path / 'convergence_teacher.png')
-        (out_path / 'metrics_teacher.json').write_text(json.dumps(dict(history = history, total_s = round(elapsed, 1)), indent = 2))
+            save_ckpt(ckpt_path, ema_actor.ema_model, extra = dict(best = ev))
+        save_ckpt(last_path, ema_actor.ema_model)
+        save_training_plot(history, out_path / f'convergence_{mode}.png', title = plot_title)
+        (out_path / f'metrics_{mode}.json').write_text(json.dumps(dict(mode = mode, history = history, total_s = round(elapsed, 1)), indent = 2))
 
-    print(f'[SuperMimic Rugged] pure SuperMimic LiDAR teacher (envs={num_envs}, iters={num_iterations}, imag_H={imag_horizon}, contact_aux={use_contact_aux}, dev={dev})', flush = True)
-    collect(warmup_steps, random = not exists(resume_from), noise = 0.10 if exists(resume_from) else 0.18)
+    p_gt_init = 0. if (not asymmetric or exists(resume_from) or gt_anneal_iters <= 0) else gt_start
+    print(
+        f'[SuperMimic Rugged {mode}] {"Asymmetric single-stage" if asymmetric else "Ground-truth actor & critic"} '
+        f'(envs={num_envs}, iters={num_iterations}, imag_H={imag_horizon}, contact_aux={use_contact_aux}, '
+        f'{f"p_gt={p_gt_init:.2f}->0/{gt_anneal_iters}, " if asymmetric else ""}dev={dev})',
+        flush = True,
+    )
+    runner.p_gt = p_gt_init
+    runner.resample_modes()
+    collect(warmup_steps, random = not exists(resume_from), noise = 0.10 if exists(resume_from) else 0.18, p_gt = p_gt_init)
     wm_loss = wm_trainer.fit(buffer, warmup_wm_updates // (2 if exists(resume_from) else 1), **wm_fit_kwargs)
-    eval_and_log(0, init_level, wm_loss)
+    rec_info = step_perception(warmup_vis_updates // (2 if exists(resume_from) else 1))
+    eval_and_log(0, init_level, p_gt_init, wm_loss, rec_info)
 
     cur_level, terrain_gen = init_level, 1
     for it in range(1, num_iterations + 1):
         frac = (it - 1) / max(1, num_iterations - 1)
+        p_gt = 0. if (not asymmetric or exists(resume_from) or gt_anneal_iters <= 0) else max(0., gt_start * (1. - (it - 1) / float(gt_anneal_iters)))
+
         last_surv = history[-1]['ev_survival'] if history else 0.
         if exists(resume_from) or curriculum_ramp_iters <= 0:
             target_level = 1.0
         else:
             sched = min(1.0, init_level + (1.0 - init_level) * (it / curriculum_ramp_iters))
-            target_level = sched if (last_surv >= 0.30 or it >= curriculum_ramp_iters) else min(cur_level + 0.10, max(0.35, sched * 0.6))
+            gate_surv = max(last_surv, history[-1].get('gt_diag_surv', 0.)) if (asymmetric and p_gt > 0. and history) else last_surv
+            target_level = sched if (gate_surv >= 0.30 or it >= curriculum_ramp_iters) else min(cur_level + 0.10, max(0.35, sched * 0.6))
 
-        if it % curriculum_refresh_every == 0 and (target_level > cur_level + 0.04 or it % (curriculum_refresh_every * 3) == 0):
+        refresh_mult = max(1, refresh_at_max_mult) if asymmetric else 3
+        if it % curriculum_refresh_every == 0 and (target_level > cur_level + 0.04 or it % (curriculum_refresh_every * refresh_mult) == 0):
             cur_level, terrain_gen = target_level, terrain_gen + 1
             for i, (kind, lvl, ts) in enumerate(default_train_specs(num_envs, cur_level, seed * 100 + terrain_gen * 1000)):
                 train_envs.rebuild_env_terrain(i, kind, lvl, ts)
                 buffer.end_episode(i)
+            if exists(stereo_rig):
+                stereo_rig.sync_models(train_envs.models)
             train_envs.reset_all()
-            deploy.reset(torch.ones(num_envs, dtype = torch.bool, device = dev))
-            collect(48, noise = max(0.05, (0.10 if exists(resume_from) else 0.16) * (1. - 0.6 * frac)))
+            runner.p_gt = p_gt
+            runner.reset(torch.ones(num_envs, dtype = torch.bool, device = dev))
+            collect(48, noise = max(0.05, (0.10 if exists(resume_from) else 0.16) * (1. - 0.6 * frac)), p_gt = p_gt)
             wm_loss = wm_trainer.fit(buffer, wm_updates * 2, **wm_fit_kwargs)
+            rec_info = step_perception(vis_updates * 2)
 
         start_noise = 0.10 if exists(resume_from) else 0.18
-        collect(collect_steps, noise = start_noise + (0.03 - start_noise) * frac)
+        collect(collect_steps, noise = start_noise + (0.03 - start_noise) * frac, p_gt = p_gt)
         wm_loss = wm_trainer.fit(buffer, wm_updates, **wm_fit_kwargs)
+        rec_info = step_perception(vis_updates)
 
         actor.train()
         critic.train()
-        cur_risk = risk_aversion * 0.5 * (1. + math.cos(math.pi * frac)) if risk_aversion != 0. else 0.
+        cur_risk = cosine_decay(risk_aversion, 0., frac) if risk_aversion != 0. else 0.
+        sigma = cur_noise_sigma()
+        seed_fields = ('state', 'action', 'sim_context') + (('lidar',) if asymmetric else ()) + (('vision',) if use_stereo else ())
 
         for _ in range(policy_updates):
             sb = buffer.sample(
@@ -1972,19 +2107,47 @@ def train_teacher(
                 window_filter_mode = 'all',
                 max_age = max(16_000, curriculum_refresh_every * collect_steps * num_envs),
                 fallback_on_empty = True,
-                to_named_tuple = ('state', 'action', 'sim_context'),
+                to_named_tuple = seed_fields,
                 device = dev,
             )
-            s0 = sb.state[:, -1]
-            tids0 = sb.sim_context[:, -1]
+            s0, tids0 = sb.state[:, -1], sb.sim_context[:, -1]
+            past_act = sb.action[:, -(action_window + 1) : -1]
+
+            loss_rec_joint = None
+            if asymmetric:
+                prop_w = sb.state[:, -obs_window:, :DIM_PROPRIO]
+                vis_w = augment_stereo(sb.vision[:, -vis_window:]) if use_stereo else None
+                gt_seq = sb.lidar[:, -lidar_window:]
+                h_hat_seq = actor.predict_heightmap(vis_w, prop_w)
+                loss_rec_joint, rec_info = long_heightmap_loss(h_hat_seq, gt_seq)
+                ema_h_rms = 0.96 * ema_h_rms + 0.04 * rec_info['rms']
+
+                h_hat_bptt = scale_grad(h_hat_seq, bptt_vis_grad_scale)
+                bias = sample_correlated_lidar_noise(batch_size, 0.70 * sigma, dev)
+                if p_gt > 0.:
+                    use_gt_mask = torch.rand((batch_size, 1, 1), device = dev) < p_gt
+                    h0_seq = torch.where(use_gt_mask, add_lidar_noise(gt_seq, bias, 0.35 * sigma), h_hat_bptt)
+                else:
+                    h0_seq = h_hat_bptt
+
+                s_past = sb.state[:, :-1]
+                cmd_past = heading_cmd_from_pose(s_past[..., DIM_DYN : DIM_DYN + DIM_POSE])
+                lid_past = cat((add_lidar_noise(sb.lidar[:, :-2], bias, 0.35 * sigma), h0_seq[:, 0:1]), dim = 1)
+                past_obs = cat((s_past[..., :DIM_PROPRIO], cmd_past, lid_past), dim = -1)
+
+                imag_ctx.update(step = 0, h0 = h0_seq[:, 1], bias = bias, step_sigma = 0.45 * sigma)
+            else:
+                past_obs = state_to_obs(sb.state[:, :-1], tids0)
+
             rollout = supermimic(
                 s0,
                 sim_context = tids0,
                 references = tids0,
-                past_obs = state_to_obs(sb.state[:, :-1], tids0),
-                past_actions = sb.action[:, -(action_window + 1) : -1],
+                past_obs = past_obs,
+                past_actions = past_act,
                 num_rollout_timesteps = imag_horizon,
             )
+            imag_ctx.update(h0 = None, bias = None)
 
             with torch.no_grad(), frozen(supermimic.target_critic, eval = True):
                 v0 = supermimic.target_critic(s0, None, tids0)
@@ -1997,12 +2160,22 @@ def train_teacher(
                 baseline_value = v0,
                 risk_aversion = cur_risk,
             )
-            actor_opt.zero_grad(set_to_none = True)
+            if asymmetric:
+                actor_loss = actor_loss + rec_joint_weight * loss_rec_joint
+
+            policy_opt.zero_grad(set_to_none = True)
+            if exists(vis_opt):
+                vis_opt.zero_grad(set_to_none = True)
             actor_loss.backward()
-            clip_grad_norm_(actor.parameters(), 1.)
-            clip_grad_value_(actor.parameters(), 0.1)
-            actor_opt.step()
-            actor_sched.step()
+            clip_grad_norm_(policy_params, 1.)
+            clip_grad_value_(policy_params, 0.1)
+            policy_opt.step()
+            policy_sched.step()
+            if exists(vis_opt):
+                clip_grad_norm_(perc_params, 1.)
+                vis_opt.step()
+                if vis_sched.last_epoch < total_vis_steps:
+                    vis_sched.step()
             ema_actor.update()
 
             for c_i in range(critic_updates):
@@ -2045,243 +2218,52 @@ def train_teacher(
             supermimic.update_ema()
 
         if it % eval_every == 0 or it == num_iterations:
-            eval_and_log(it, cur_level, wm_loss)
+            eval_and_log(it, cur_level, p_gt, wm_loss, rec_info)
 
     actor.load_state_dict(torch.load(ckpt_path, map_location = dev, weights_only = False)['actor'])
-    final_ev = evaluate_policy('lidar', actor, dev, eval_specs = eval_specs, horizon = horizon, render_path = (out_path / 'microduck_rugged_lidar_teacher.mp4') if save_video else None, render_title = 'LiDAR Teacher (Pure SuperMimic)')
-    save_teacher(ckpt_path, actor, extra = dict(best = final_ev))
-    payload = dict(history = history, final = final_ev, total_s = round(time.perf_counter() - t0, 1))
-    (out_path / 'metrics_teacher.json').write_text(json.dumps(payload, indent = 2))
-    print(f'[TEACHER DONE] {format_eval(final_ev)} | total={payload["total_s"]:.1f}s', flush = True)
-    return payload
-
-# training: stage 2 (DAgger distillation -> stereo RGB student or blind control)
-
-def distill_stereo(
-    teacher_ckpt: str = './results_microduck_rugged/teacher_lidar_best.pt',
-    out_dir: str = './results_microduck_rugged',
-    seed: int = 42,
-    blind_student: bool = False,
-    num_envs: int = 16,
-    horizon: int = 400,
-    vis_window: int = 2,
-    bc_steps: int = 260,
-    bc_epochs: int = 8,
-    dagger_iters: int = 36,
-    rollout_steps: int = 140,
-    dagger_epochs: int = 1,
-    batch_size: int = 128,
-    max_samples: int = 24_000,
-    buffer_size: int = 60_000,
-    lr: float = 3.5e-4,
-    lr_end: float = 3.5e-5,
-    beta_start: float = 0.75,
-    beta_decay_frac: float = 0.35,
-    student_noise: float = 0.03,
-    aux_lidar_weight: float = 0.65,
-    rep_align_weight: float = 0.30,
-    eval_every: int = 4,
-    save_video: bool = True,
-    device: str | None = None,
-):
-    dev = select_device(device)
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    out_path = Path(out_dir)
-    out_path.mkdir(parents = True, exist_ok = True)
-    tag, use_vision = ('blind_student' if blind_student else 'stereo_student'), not blind_student
-
-    ckpt = torch.load(teacher_ckpt, map_location = dev, weights_only = False)
-    cfg = ckpt['config']
-    obs_window, action_window, lidar_window = int(cfg['obs_window']), int(cfg['action_window']), int(cfg['lidar_window'])
-
-    teacher = MicroDuckLidarActor(obs_window = obs_window, action_window = action_window, lidar_window = lidar_window).to(dev)
-    teacher.load_state_dict(ckpt['actor'])
-    teacher.eval().requires_grad_(False)
-
-    eval_specs = default_eval_specs(1.0)
-    teacher_ev = evaluate_policy('lidar', teacher, dev, eval_specs = eval_specs, horizon = horizon)
-    print(f'[{tag} | TEACHER] {format_eval(teacher_ev)}', flush = True)
-
-    student = MicroDuckStereoStudentActor(
-        obs_window = obs_window,
-        action_window = action_window,
-        vis_window = vis_window,
-        use_vision = use_vision,
-        predict_aux_lidar = aux_lidar_weight > 0.,
-    ).to(dev)
-    ema_student = EMA(student, beta = 0.985, include_online_model = False, update_after_step = 50, update_every = 1).to(dev)
-
-    bc_grad_steps = max(1, math.ceil((num_envs * bc_steps) / batch_size) * bc_epochs)
-    dagger_grad_steps = dagger_iters * max(1, math.ceil(max_samples / batch_size) * dagger_epochs)
-    total_grad_steps = bc_grad_steps + dagger_grad_steps
-
-    optimizer = AdamW(student.parameters(), lr = lr, weight_decay = 1e-4)
-    scheduler = CosineAnnealingLR(optimizer, T_max = max(1, total_grad_steps), eta_min = lr_end)
-    grad_steps = 0
-
-    def on_train_step():
-        nonlocal grad_steps
-        grad_steps += 1
-        if grad_steps <= total_grad_steps:
-            scheduler.step()
-        ema_student.update()
-
-    train_envs = MicroDuckRuggedEnvs(
-        default_train_specs(num_envs, 1.0, 50_000 + seed * 100),
-        horizon = horizon,
-        seed = seed + 77,
-        random_x_spawn_prob = 0.55,
-        device = dev,
+    titles = dict(
+        stereo = 'Stereo Actor (Asymmetric SuperMimic)',
+        blind = 'Blind Actor (Proprio Only)',
+        lidar = 'LiDAR Actor (Ground-Truth SuperMimic)',
     )
-    stereo_rig = StereoEyesRig(train_envs.models) if use_vision else None
-    dagger_env = MicroDuckStereoDaggerEnv(
-        train_envs,
-        stereo_rig,
-        obs_window = obs_window,
-        action_window = action_window,
-        device = dev,
-    )
-
-    aux_kw = dict(
-        aux_obs_fn = lambda obs, info, step: obs['lidar'],
-        aux_layer = 'aux_feat',
-        aux_loss_fn = lambda feat, target: F.smooth_l1_loss(
-            student.aux_lidar_head(feat), target, beta = 0.4, reduction = 'none'
-        ).mean(dim = -1),
-        aux_loss_weight = aux_lidar_weight,
-    ) if (aux_lidar_weight > 0. and exists(student.aux_lidar_head)) else dict()
-
-    rep_kw = dict(
-        student_layer = f'net.layers.{student.depth - 1}',
-        teacher_layer = f'net.layers.{teacher.depth - 1}',
-        rep_align_weight = rep_align_weight,
-    ) if rep_align_weight > 0. else dict()
-
-    distiller = DaggerDistiller(
-        student,
-        teacher,
-        env = dagger_env,
-        optimizer = optimizer,
-        student_state_fn = lambda obs, info, step: dict(
-            proprio = obs['proprio'],
-            past_act = obs['past_act'],
-            cmd = obs['cmd'],
-            **({'vision': obs['vision']} if use_vision else {}),
-        ),
-        teacher_obs_fn = lambda obs, info, step: obs['teacher_feat'],
-        loss_fn = mse_loss,
-        buffer_size = buffer_size,
-        buffer_device = 'cpu',
-        history_windows = dict(proprio = obs_window, **({'vision': vis_window} if use_vision else {})),
-        augment_fn = make_stereo_augment_fn() if use_vision else None,
-        on_train_step = on_train_step,
-        max_samples = max_samples,
-        batch_size = batch_size,
-        epochs = dagger_epochs,
-        max_grad_norm = 1.0,
-        action_to_env_fn = lambda a: a.clamp(-1., 1.),
-        device = dev,
-        **aux_kw,
-        **rep_kw,
-    )
-
-    t0 = time.perf_counter()
-    history = []
-    best_score = -float('inf')
-    ckpt_path = out_path / f'{tag}_best.pt'
-
-    def run_eval(it: int, beta: float, stats: dict):
-        nonlocal best_score
-        eval_model = ema_student.ema_model if grad_steps >= 50 else student
-        ev = evaluate_policy('stereo', eval_model, dev, eval_specs = eval_specs, horizon = horizon, teacher_for_diag = teacher)
-        elapsed = time.perf_counter() - t0
-        rec = dict(
-            iter = it,
-            env_steps = int(distiller.count),
-            grad_steps = grad_steps,
-            beta = round(beta, 3),
-            train_loss = round(float(stats.get('loss', float('nan'))), 5),
-            elapsed_s = round(elapsed, 1),
-            **ev,
-        )
-        history.append(rec)
-        print(f'[{tag} | it {it:2d}/{dagger_iters:2d} b={beta:.2f}] steps {distiller.count:6d} | {format_eval(ev)} | loss {rec["train_loss"]:.4f} | {elapsed:5.1f}s', flush = True)
-        if rugged_score(ev) > best_score:
-            best_score = rugged_score(ev)
-            torch.save(
-                dict(
-                    student = eval_model.state_dict(),
-                    use_vision = use_vision,
-                    obs_window = obs_window,
-                    action_window = action_window,
-                    vis_window = vis_window,
-                    teacher_ckpt = str(teacher_ckpt),
-                    teacher_ev = teacher_ev,
-                    best = ev,
-                    history = history,
-                ),
-                ckpt_path,
-            )
-        save_dagger_plot(
-            history,
-            teacher_ev,
-            out_path / f'convergence_{tag}.png',
-            title = f'MicroDuck Rugged Terrain - {tag.replace("_", " ").title()} vs LiDAR Teacher',
-        )
-        (out_path / f'metrics_{tag}.json').write_text(json.dumps(dict(teacher_ev = teacher_ev, history = history, total_s = round(elapsed, 1)), indent = 2))
-
-    run_eval(0, 1.0, distiller.pretrain(steps = bc_steps, epochs = bc_epochs, return_loss_breakdown = True))
-    decay_iters = max(1, int(round(dagger_iters * beta_decay_frac)))
-    for it in range(1, dagger_iters + 1):
-        beta = max(0., beta_start * (1. - it / decay_iters))
-        stats = distiller.step(
-            collect_steps = rollout_steps,
-            epochs = dagger_epochs,
-            sample = False,
-            beta = beta,
-            episode_level_beta = True,
-            student_noise = student_noise * max(0., 1. - it / max(1, dagger_iters)),
-            return_loss_breakdown = True,
-        )
-        if (it % eval_every == 0) or (it == dagger_iters) or (it == 1):
-            run_eval(it, beta, stats)
-
-    student.load_state_dict(torch.load(ckpt_path, map_location = dev, weights_only = False)['student'])
     final_ev = evaluate_policy(
-        'stereo',
-        student,
+        'stereo' if asymmetric else 'lidar',
+        actor,
         dev,
         eval_specs = eval_specs,
         horizon = horizon,
-        teacher_for_diag = teacher,
-        render_path = (out_path / f'microduck_rugged_{tag}.mp4') if save_video else None,
-        render_title = 'Blind Student (Proprio Only)' if blind_student else 'Stereo Student (2-Eye RGB Only)',
+        render_path = (out_path / f'microduck_rugged_{mode}.mp4') if save_video else None,
+        render_title = titles[mode],
     )
-    payload = dict(teacher_ev = teacher_ev, final = final_ev, history = history, total_s = round(time.perf_counter() - t0, 1))
-    (out_path / f'metrics_{tag}.json').write_text(json.dumps(payload, indent = 2))
-    print(f'[DONE {tag}] {format_eval(final_ev)} | teacher x={teacher_ev["ev_x"]:+.2f}m surv={teacher_ev["ev_survival"]*100:.0f}% | t={payload["total_s"]:.1f}s', flush = True)
+    save_ckpt(ckpt_path, actor, extra = dict(best = final_ev))
+    payload = dict(mode = mode, history = history, final = final_ev, total_s = round(time.perf_counter() - t0, 1))
+    (out_path / f'metrics_{mode}.json').write_text(json.dumps(payload, indent = 2))
+    print(f'[DONE {mode.upper()}] {format_eval(final_ev)} | total={payload["total_s"]:.1f}s', flush = True)
     return payload
 
 # comparison & showcase rendering
 
 def load_checkpoint_policy(path: Path | str, device: torch.device) -> tuple[str, Module, str, str]:
     ck = torch.load(path, map_location = device, weights_only = False)
-    if 'student' in ck:
-        pol = MicroDuckStereoStudentActor(
-            obs_window = ck['obs_window'],
-            action_window = ck['action_window'],
-            vis_window = ck['vis_window'],
-            use_vision = ck['use_vision'],
-        ).to(device)
-        pol.load_state_dict(ck['student'])
-        prefix = 'stereo_student' if ck['use_vision'] else 'blind_student'
-        title = 'Stereo Student' if ck['use_vision'] else 'Blind Student'
-        return 'stereo', pol, prefix, title
+    cfg = ck.get('config', {})
+    perception = cfg.get('perception') or ck.get('mode')
+    if not exists(perception):
+        perception = ('stereo' if cfg.get('use_vision', 'vision_encoder.out_norm.weight' in ck['actor']) else 'blind') if ('heightmap_head.layers.0.0.weight' in ck['actor']) else 'lidar'
 
-    pol = MicroDuckLidarActor(**ck['config']).to(device)
+    pol = MicroDuckActor(
+        perception = perception,
+        obs_window = cfg.get('obs_window', 6),
+        action_window = cfg.get('action_window', 3),
+        lidar_window = cfg.get('lidar_window', 2),
+        vis_window = cfg.get('vis_window', 2),
+    ).to(device)
     pol.load_state_dict(ck['actor'])
-    return 'lidar', pol, 'lidar_teacher', 'LiDAR Teacher'
+    meta = dict(
+        stereo = ('stereo', 'stereo_actor', 'Stereo Actor'),
+        blind = ('stereo', 'blind_actor', 'Blind Actor'),
+        lidar = ('lidar', 'lidar_actor', 'LiDAR Actor (GT)'),
+    )[perception]
+    return meta[0], pol, meta[1], meta[2]
 
 def render_comparison(
     out_dir: str = './results_microduck_rugged',
@@ -2308,47 +2290,30 @@ def render_comparison(
             render_env_idx = render_env_idx,
             render_title = 'Flat-Ground Gait (Zero-Shot)',
         )
-        print(f'[EVAL flat_gait]     {format_eval(summary["flat_gait_zeroshot"])}', flush = True)
+        print(f'[EVAL flat_gait]   {format_eval(summary["flat_gait_zeroshot"])}', flush = True)
 
-    teacher = None
-    t_ckpt_path = out_path / 'teacher_lidar_best.pt'
-    if t_ckpt_path.exists():
-        _, teacher, _, _ = load_checkpoint_policy(t_ckpt_path, dev)
-        videos['lidar'] = out_path / 'compare_lidar_teacher.mp4'
-        summary['lidar_teacher'] = evaluate_policy(
-            'lidar',
-            teacher,
-            dev,
-            eval_specs = eval_specs,
-            horizon = horizon,
-            render_path = videos['lidar'],
-            render_env_idx = render_env_idx,
-            render_title = 'LiDAR Teacher (Pure SuperMimic)',
-        )
-        print(f'[EVAL lidar_teacher] {format_eval(summary["lidar_teacher"])}', flush = True)
-
-    for tag, title in (
-        ('stereo_student', 'Stereo Student (2-Eye RGB Only)'),
-        ('blind_student', 'Blind Student (Proprio Only)'),
+    for tag, candidates, title in (
+        ('lidar_actor', ('actor_lidar_best.pt', 'teacher_lidar_best.pt'), 'LiDAR Actor (Ground-Truth)'),
+        ('stereo_actor', ('actor_stereo_best.pt',), 'Stereo Actor (Asymmetric 2-Eye RGB)'),
+        ('blind_actor', ('actor_blind_best.pt',), 'Blind Actor (Proprio Only)'),
     ):
-        s_path = out_path / f'{tag}_best.pt'
-        if s_path.exists():
-            _, st, _, _ = load_checkpoint_policy(s_path, dev)
+        c_path = next((out_path / name for name in candidates if (out_path / name).exists()), None)
+        if exists(c_path):
+            kind, pol, _, _ = load_checkpoint_policy(c_path, dev)
             videos[tag] = out_path / f'compare_{tag}.mp4'
             summary[tag] = evaluate_policy(
-                'stereo',
-                st,
+                kind,
+                pol,
                 dev,
                 eval_specs = eval_specs,
                 horizon = horizon,
-                teacher_for_diag = teacher,
                 render_path = videos[tag],
                 render_env_idx = render_env_idx,
                 render_title = title,
             )
-            print(f'[EVAL {tag:14s}] {format_eval(summary[tag])}', flush = True)
+            print(f'[EVAL {tag:12s}] {format_eval(summary[tag])}', flush = True)
 
-    order = [videos[k] for k in ('flat', 'blind_student', 'lidar', 'stereo_student') if k in videos and videos[k].exists()]
+    order = [videos[k] for k in ('flat', 'blind_actor', 'lidar_actor', 'stereo_actor') if k in videos and videos[k].exists()]
     if len(order) >= 2:
         stitch_grid_video(order, out_path / 'microduck_rugged_comparison.mp4')
         print(f'[SAVED COMPARISON] {out_path / "microduck_rugged_comparison.mp4"}', flush = True)
@@ -2357,7 +2322,7 @@ def render_comparison(
     return summary
 
 def render_showcase(
-    ckpt: str = './results_microduck_rugged/stereo_student_best.pt',
+    ckpt: str = './results_microduck_rugged/actor_stereo_best.pt',
     out_dir: str = './results_microduck_rugged/videos',
     horizon: int = 400,
     num_seeds: int = 4,
@@ -2404,16 +2369,14 @@ def render_showcase(
     print(f'[SAVED SHOWCASE] {out / f"{prefix}_4terrains.mp4"} ({", ".join(chosen_grid)})', flush = True)
 
 def run_all(out_dir: str = './results_microduck_rugged', seed: int = 42, device: str | None = None):
-    train_teacher(out_dir = out_dir, seed = seed, device = device)
-    teacher_ckpt = str(Path(out_dir) / 'teacher_lidar_best.pt')
-    distill_stereo(teacher_ckpt = teacher_ckpt, out_dir = out_dir, seed = seed, blind_student = False, device = device)
-    distill_stereo(teacher_ckpt = teacher_ckpt, out_dir = out_dir, seed = seed, blind_student = True, device = device)
+    train(use_vision = True, out_dir = out_dir, seed = seed, device = device)
+    train(use_vision = False, out_dir = out_dir, seed = seed, device = device)
+    train(blind = True, out_dir = out_dir, seed = seed, device = device)
     return render_comparison(out_dir = out_dir, device = device)
 
 if __name__ == '__main__':
     fire.Fire(dict(
-        train_teacher = train_teacher,
-        distill_stereo = distill_stereo,
+        train = train,
         render_comparison = render_comparison,
         render_showcase = render_showcase,
         run_all = run_all,
