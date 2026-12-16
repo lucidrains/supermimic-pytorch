@@ -266,7 +266,7 @@ class SpiderEyesRig:
                 width = EYE_W * EYE_SUPERSAMPLE, height = EYE_H * EYE_SUPERSAMPLE,
                 geom_ids = gids, geom_rgba = rgba_arr,
                 checker_scale = 3.0, checker_rgb1 = FLOOR_RGB1, checker_rgb2 = FLOOR_RGB2,
-                light_dir = (0., 0., 1.), haze_dist = 8.0,
+                light_dir = (0., 0., 1.), ambient = 0.55, diffuse = 0.25, headlight = 0.45, haze_dist = 8.0,
             )
             for k in range(NUM_EYES)
         ]
@@ -277,7 +277,9 @@ class SpiderEyesRig:
         blocks = rgb.reshape(rgb.shape[0], EYE_H, s, EYE_W, s, 3).transpose(0, 1, 3, 2, 4, 5)
         blocks = blocks.reshape(rgb.shape[0], EYE_H, EYE_W, s * s, 3)
         chroma = mx.max(blocks, axis = -1) - mx.min(blocks, axis = -1)
-        idx = mx.argmax(chroma, axis = -1)[..., None, None]
+        warm = blocks[..., 0] - blocks[..., 2]
+        score = mx.maximum(chroma, 1.5 * warm)
+        idx = mx.argmax(score, axis = -1)[..., None, None]
         return mx.take_along_axis(blocks, idx, axis = 3)[..., 0, :]
 
     def render(self, datas: list[mujoco.MjData]) -> np.ndarray:
@@ -447,7 +449,7 @@ class DodgeReward(Module):
 
         ts = next_states[..., DIM_CORE:]
         rel_xy, vel_xy = ts[..., 0:2], ts[..., 3:5]
-        min_d, hit, w_xy = ts[..., 6], ts[..., 9], ts[..., 10:12]
+        min_d, hit, w_xy = ts[..., 6].clamp(min = 0.), ts[..., 9].clamp(0., 1.), ts[..., 10:12]
 
         dist_xy = (rel_xy.square().sum(dim = -1) + 1e-6).sqrt()
         closing = -(vel_xy * rel_xy).sum(dim = -1) / dist_xy
@@ -645,6 +647,8 @@ class MicroDuckDodgeEnvs:
                 next_st[i], next_c[i], terms[i] = self.states[i], self.contacts[i], True
             else:
                 next_st[i], next_c[i] = self._pack_state(d), c_any
+                if c_any[2] > 0.5:
+                    next_st[i, DIM_CORE + 9] = 1.0
                 terms[i] = bool(dodge_terminate(torch.from_numpy(next_st[i : i + 1])).item() > 0.5)
                 truncs[i] = (not terms[i]) and (self.steps[i] >= HORIZON)
 
@@ -761,7 +765,14 @@ def train(
     seed: int = 42,
     use_contact_aux: bool = True,
     contact_aux_weight: float = 0.08,
+    contact_num_bins: int = 4,
+    contact_bin_width: int = 8,
+    contact_first_contact: bool = True,
+    contact_competitive: bool = False,
+    contact_channels: str = 'all',
+    contact_censored_windows: bool = True,
     eval_every: int = 40,
+    save_video: bool = True,
     device: str | None = None,
 ):
     dev = select_device(device)
@@ -799,7 +810,20 @@ def train(
         obs_normalizer = False, reward_fn = reward_fn, termination_fn = dodge_terminate,
         discount_factor = 0.99, observation_noise_scale = 0.0, use_median_grad_clip = True,
     ).to(dev)
-    contact_head = AnticipatoryContactHead.from_supermimic(supermimic, num_contacts = NUM_CONTACTS, bin_width = 8).to(dev) if use_contact_aux else None
+    assert contact_channels in ('all', 'ball', 'ball_hit'), f'unknown contact_channels={contact_channels!r}'
+    ch_slice = dict(all = slice(0, 4), ball = slice(2, 4), ball_hit = slice(2, 3))[contact_channels]
+    n_aux_ch = dict(all = 4, ball = 2, ball_hit = 1)[contact_channels]
+    n_aux_feet = NUM_FEET if contact_channels == 'all' else n_aux_ch
+
+    contact_head = AnticipatoryContactHead.from_supermimic(
+        supermimic,
+        num_contacts = n_aux_ch,
+        num_bins = contact_num_bins,
+        bin_width = contact_bin_width,
+        first_contact = contact_first_contact,
+        competitive = contact_competitive,
+        num_feet = n_aux_feet,
+    ).to(dev) if use_contact_aux else None
 
     buffer = StreamReplayBuffer(num_streams = num_envs, capacity = 140_000, fields = dict(
         state = ('float', DIM_STATE), action = ('float', NUM_JOINTS),
@@ -860,7 +884,14 @@ def train(
             cam_opt.zero_grad(set_to_none = True); loss.backward(); clip_grad_norm_(neural_cam.parameters(), 1.0); cam_opt.step()
         return fg
 
-    print(f'[MicroDuck Dodge] params={sum(p.numel() for p in actor.parameters()):,} | eyes={NUM_EYES} | contacts={NUM_CONTACTS} | contact_aux={use_contact_aux} | dev={dev}', flush = True)
+    c_params = sum(p.numel() for p in contact_head.parameters()) if exists(contact_head) else 0
+    print(
+        f'[MicroDuck Dodge] params={sum(p.numel() for p in actor.parameters()):,} | eyes={NUM_EYES} | '
+        f'contacts={NUM_CONTACTS} | contact_aux={use_contact_aux}'
+        f'{f"(ch={contact_channels},fc={contact_first_contact},comp={contact_competitive},{contact_num_bins}x{contact_bin_width},cens={contact_censored_windows},params={c_params:,})" if use_contact_aux else ""} '
+        f'| dev={dev}',
+        flush = True,
+    )
     collect(warmup_steps, random = True)
     world_model.state_normalizer.update(buffer.sample(min(2048, warmup_steps * num_envs), fields = ('state',), device = dev)['state'])
     wm_loss = wm_trainer.fit(buffer, warmup_wm, **wm_fit_kw)
@@ -892,18 +923,47 @@ def train(
 
             ca_critic = None
             if exists(contact_head):
-                try:
-                    cb = buffer.sample(batch_size, horizon = seed_h + contact_head.horizon, mixture = recent_mix, to_named_tuple = ('state', 'sensor', 'action', 'contacts'), device = dev)
-                except ValueError:
-                    cb = None
-                if exists(cb):
-                    t0_c = seed_h - 1
-                    obs_f = rearrange(cat((cb.state[:, :t0_c + 1, :DIM_PROPRIO], cb.sensor[:, :t0_c + 1].float() / 255.0), dim = -1), 'b w d -> b (w d)')
-                    act_f = rearrange(cb.action[:, t0_c - actor.action_window : t0_c], 'b w d -> b (w d)')
-                    tgts, msk = contact_head.targets(cb.contacts[:, t0_c : t0_c + contact_head.horizon])
-                    ca_a, c_stat = contact_head(actor.latent(cat((obs_f, act_f), dim = -1)), cb.action[:, t0_c], targets = tgts, mask = msk, return_stats = True)
-                    ca_critic = contact_head(critic.latent(cb.state[:, t0_c]), targets = tgts, mask = msk, critic = True)
-                    actor_loss = actor_loss + contact_aux_weight * ca_a
+                t0_c = seed_h - 1
+                win_h = t0_c + contact_head.horizon
+                if contact_censored_windows:
+                    try:
+                        cb = buffer.sample(
+                            int(batch_size * 1.25),
+                            horizon = win_h,
+                            strict_horizon = False,
+                            return_mask = True,
+                            mixture = recent_mix,
+                            fields = ('state', 'sensor', 'action', 'contacts'),
+                            device = dev,
+                        )
+                    except ValueError:
+                        cb = None
+                    if exists(cb):
+                        valid_idx = torch.nonzero(cb['_lens'] >= seed_h, as_tuple = True)[0][:batch_size]
+                        if valid_idx.numel() > 0:
+                            s_cb = cb['state'][valid_idx]
+                            sens_cb = cb['sensor'][valid_idx]
+                            act_cb = cb['action'][valid_idx]
+                            c_cb = cb['contacts'][valid_idx, t0_c : win_h, ch_slice]
+                            sm_cb = cb['_mask'][valid_idx, t0_c : win_h]
+                            obs_f = rearrange(cat((s_cb[:, :t0_c + 1, :DIM_PROPRIO], sens_cb[:, :t0_c + 1].float() / 255.0), dim = -1), 'b w d -> b (w d)')
+                            act_f = rearrange(act_cb[:, t0_c - actor.action_window : t0_c], 'b w d -> b (w d)')
+                            tgts, msk = contact_head.targets(c_cb, step_mask = sm_cb)
+                            ca_a, c_stat = contact_head(actor.latent(cat((obs_f, act_f), dim = -1)), act_cb[:, t0_c], targets = tgts, mask = msk, return_stats = True)
+                            ca_critic = contact_head(critic.latent(s_cb[:, t0_c]), targets = tgts, mask = msk, critic = True)
+                            actor_loss = actor_loss + contact_aux_weight * ca_a
+                else:
+                    try:
+                        cb = buffer.sample(batch_size, horizon = seed_h + contact_head.horizon, mixture = recent_mix, to_named_tuple = ('state', 'sensor', 'action', 'contacts'), device = dev)
+                    except ValueError:
+                        cb = None
+                    if exists(cb):
+                        obs_f = rearrange(cat((cb.state[:, :t0_c + 1, :DIM_PROPRIO], cb.sensor[:, :t0_c + 1].float() / 255.0), dim = -1), 'b w d -> b (w d)')
+                        act_f = rearrange(cb.action[:, t0_c - actor.action_window : t0_c], 'b w d -> b (w d)')
+                        tgts, msk = contact_head.targets(cb.contacts[:, t0_c : win_h, ch_slice])
+                        ca_a, c_stat = contact_head(actor.latent(cat((obs_f, act_f), dim = -1)), cb.action[:, t0_c], targets = tgts, mask = msk, return_stats = True)
+                        ca_critic = contact_head(critic.latent(cb.state[:, t0_c]), targets = tgts, mask = msk, critic = True)
+                        actor_loss = actor_loss + contact_aux_weight * ca_a
 
             actor_opt.zero_grad(); actor_loss.backward()
             clip_grad_norm_(actor.parameters(), 1.0); clip_grad_value_(actor.parameters(), 0.1)
@@ -927,17 +987,18 @@ def train(
                 torch.mps.empty_cache()
 
         if it % 20 == 0 or it == iters:
-            ca_txt = f' | f_acc={c_stat.foot_acc*100:.0f}% b_acc={c_stat.body_acc*100:.0f}%' if exists(c_stat) else ''
+            ca_txt = f' | c_l={c_stat.loss:.3f} f_acc={c_stat.foot_acc*100:.0f}%' + (f' b_acc={c_stat.body_acc*100:.0f}%' if not math.isnan(c_stat.body_acc) else '') if exists(c_stat) else ''
             print(f'  [it {it:3d}/{iters}] steps={total_steps:6d} | wm={wm_loss:.4f} fg={fg_loss:.4f} | imag_r={float(rollout.rewards.detach().mean()):+.3f}{ca_txt} | {time.perf_counter() - t0:5.1f}s', flush = True)
 
         if it % eval_every == 0 or it == iters:
-            ev = evaluate_dodge(model, ema_actor.ema_model, dev, cam_rig = cam_rig, render_path = (out / 'eval.mp4') if it == iters else None, seed = 91_000 + it)
-            history.append(dict(iter = it, steps = total_steps, wm = round(wm_loss, 4), **ev))
+            ev = evaluate_dodge(model, ema_actor.ema_model, dev, cam_rig = cam_rig, render_path = (out / 'eval.mp4') if (save_video and it == iters) else None, seed = 91_000 + it)
+            c_rec = dict(contact_loss = round(c_stat.loss, 4), contact_foot_acc = round(c_stat.foot_acc, 4), contact_body_acc = None if math.isnan(c_stat.body_acc) else round(c_stat.body_acc, 4)) if exists(c_stat) else {}
+            history.append(dict(iter = it, steps = total_steps, wm = round(wm_loss, 4), **c_rec, **ev))
             print(f'=== [EVAL it {it:3d}] {ev} ===', flush = True)
             if ev['primary_score'] >= best_score:
                 best_score, best_metrics = ev['primary_score'], ev
                 torch.save(dict(actor = ema_actor.ema_model.state_dict(), metrics = ev, iter = it), out / 'best.pt')
-                if it != iters:
+                if save_video and it != iters:
                     evaluate_dodge(model, ema_actor.ema_model, dev, cam_rig = cam_rig, render_path = out / 'eval.mp4', seed = 99_000)
 
     (out / 'eval.json').write_text(json.dumps(dict(best_metrics = best_metrics, history = history), indent = 2))

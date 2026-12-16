@@ -1716,6 +1716,9 @@ def train(
     contact_aux_weight: float = 0.45,
     contact_num_bins: int = 4,
     contact_bin_width: int = 5,
+    contact_first_contact: bool = True,
+    contact_competitive: bool = False,
+    contact_onset_only: bool = False,
     contact_aux_updates: int = 4,
     eval_every: int = 15,
     resume_from: str | None = None,
@@ -1863,6 +1866,9 @@ def train(
             NUM_FEET,
             num_bins = contact_num_bins,
             bin_width = contact_bin_width,
+            first_contact = contact_first_contact,
+            competitive = contact_competitive,
+            onset_only = contact_onset_only,
             num_feet = NUM_FEET,
         ).to(dev)
         contact_opt = AdamW(contact_head.parameters(), lr = 3e-4, weight_decay = 0.)
@@ -1975,7 +1981,8 @@ def train(
                 past_act = sb.action[:, t0_idx - action_window : t0_idx]
                 actor_lat = actor.latent((rearrange(obs_w, 'b w d -> b (w d)'), rearrange(past_act, 'b w d -> b (w d)')))
                 critic_lat = critic.latent(s_win[:, -1], None, sb.sim_context[:, t0_idx])
-                targets, mask = contact_head.targets(sb.contacts[:, t0_idx : t0_idx + contact_head.horizon])
+                cur_c = sb.contacts[:, t0_idx - 1] if (contact_head.first_contact and contact_head.onset_only and t0_idx > 0) else None
+                targets, mask = contact_head.targets(sb.contacts[:, t0_idx : t0_idx + contact_head.horizon], current_contacts = cur_c)
                 a_loss, last_st = contact_head(actor_lat, sb.action[:, t0_idx], targets = targets, mask = mask, return_stats = True)
                 c_loss = contact_head(critic_lat, targets = targets, mask = mask, critic = True)
             else:
@@ -2025,7 +2032,7 @@ def train(
         ev = evaluate_policy('stereo' if asymmetric else 'lidar', ema_actor.ema_model, dev, eval_specs = eval_specs, horizon = horizon)
         ev_gt = evaluate_policy('stereo', ema_actor.ema_model, dev, eval_specs = eval_specs, horizon = horizon, use_gt_diag = True) if asymmetric else None
         elapsed = time.perf_counter() - t0
-        c_extra = dict(contact_foot_acc = round(contact_stats.foot_acc, 4)) if exists(contact_stats) else dict()
+        c_extra = dict(contact_foot_acc = round(contact_stats.foot_acc, 4), contact_loss = round(contact_stats.loss, 4)) if exists(contact_stats) else dict()
         c_str = f'c_acc {contact_stats.foot_acc*100:4.1f}% | ' if exists(contact_stats) else ''
         asym_extra = dict(
             p_gt = round(p_gt, 2),
@@ -2049,7 +2056,8 @@ def train(
     p_gt_init = 0. if (not asymmetric or exists(resume_from) or gt_anneal_iters <= 0) else gt_start
     print(
         f'[SuperMimic Rugged {mode}] {"Asymmetric single-stage" if asymmetric else "Ground-truth actor & critic"} '
-        f'(envs={num_envs}, iters={num_iterations}, imag_H={imag_horizon}, contact_aux={use_contact_aux}, '
+        f'(envs={num_envs}, iters={num_iterations}, imag_H={imag_horizon}, contact_aux={use_contact_aux}'
+        f'{f"(fc={contact_first_contact},comp={contact_competitive},onset={contact_onset_only},{contact_num_bins}x{contact_bin_width})" if use_contact_aux else ""}, '
         f'{f"p_gt={p_gt_init:.2f}->0/{gt_anneal_iters}, " if asymmetric else ""}dev={dev})',
         flush = True,
     )

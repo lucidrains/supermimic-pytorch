@@ -29,6 +29,8 @@ from supermimic_pytorch.supermimic import (
 from supermimic_pytorch.contact_aux import (
     ContactAuxStats,
     future_contact_bins,
+    first_contact_bins,
+    hazard_logits_to_event_probs,
     AnticipatoryContactHead
 )
 

@@ -825,6 +825,9 @@ class SpiderEyesRig:
                 checker_rgb1 = (0.20, 0.26, 0.34),
                 checker_rgb2 = (0.14, 0.19, 0.26),
                 light_dir = (0., 0., 1.),
+                ambient = 0.55,
+                diffuse = 0.25,
+                headlight = 0.45,
                 haze_dist = 8.
             )
             for k in range(self.num_eyes)
@@ -837,7 +840,9 @@ class SpiderEyesRig:
         blk = rgb.reshape(rgb.shape[0], self.eye_h, s, self.eye_w, s, 3).transpose(0, 1, 3, 2, 4, 5)
         blk = blk.reshape(rgb.shape[0], self.eye_h, self.eye_w, s * s, 3)
         chroma = mx.max(blk, axis = -1) - mx.min(blk, axis = -1)
-        idx = mx.argmax(chroma, axis = -1)[..., None, None]
+        warm = blk[..., 0] - blk[..., 2]
+        score = mx.maximum(chroma, 1.5 * warm)
+        idx = mx.argmax(score, axis = -1)[..., None, None]
         return mx.take_along_axis(blk, idx, axis = 3)[..., 0, :]
 
     def render(self, datas: list[mujoco.MjData]) -> np.ndarray:
@@ -1508,7 +1513,9 @@ class DodgeTask(BallTask):
         return np.array([hit, 1. if min_d < 0.16 else 0.], dtype = np.float32)
 
     def reward(self, c, s, *, actions = None, past_actions = None, **_) -> Tensor:
-        threat, miss_d, v_perp = ball_threat(c.ts[..., 0:2], c.ts[..., 3:5], c.lin_xy, c.ts[..., 6])
+        min_d = c.ts[..., 6].clamp(min = 0.)
+        hit = c.ts[..., 9].clamp(0., 1.)
+        threat, miss_d, v_perp = ball_threat(c.ts[..., 0:2], c.ts[..., 3:5], c.lin_xy, min_d)
         stand = torch.sigmoid((c.upright - 0.84) * 18.) * torch.sigmoid((c.trunk_h - 0.095) * 65.)
         up_ok = torch.sigmoid((c.upright - 0.92) * 22.)
         fall = fall_prob(s, min_up = 0.45, min_h = 0.060)
@@ -1525,8 +1532,8 @@ class DodgeTask(BallTask):
             - 0.35 * (0.25 + 0.75 * calm) * (c.leg_q / c.leg_stds).square().mean(dim = -1)
         )
         r_dodge = (
-            - 28. * c.ts[..., 9] - 6. * threat * F.relu(0.26 - c.ts[..., 6]).square() / (0.26 ** 2)
-            + stand * up_ok * threat * (8. * (miss_d / 0.26).clamp(0., 1.) + 2.5 * ((c.ts[..., 6] - 0.08) / 0.22).clamp(0., 1.))
+            - 28. * hit - 6. * threat * F.relu(0.26 - min_d).square() / (0.26 ** 2)
+            + stand * up_ok * threat * (8. * (miss_d / 0.26).clamp(0., 1.) + 2.5 * ((min_d - 0.08) / 0.22).clamp(0., 1.))
             + stand * up_ok * in_danger * 4.5 * (v_perp / 0.22).clamp(0., 1.)
         )
         r_smooth = smooth_penalty(
@@ -2323,6 +2330,8 @@ def train_wm_bptt(
     cam: NeuralSpiderCam | None = None,
     contact_head: AnticipatoryContactHead | None = None,
     contact_aux_weight: float = 0.08,
+    contact_ch_slice: slice | None = None,
+    contact_censored_windows: bool = True,
     emp: EmpowermentOracle | None = None,
     warmstart: bool = False,
     same_resume: bool = False,
@@ -2441,20 +2450,54 @@ def train_wm_bptt(
             if exists(contact_head):
                 try:
                     c_fields = ('state', 'action', 'contacts') + (('sensor',) if exists(cam) else ())
-                    cb = buf.sample(batch_size, horizon = seed_h + contact_head.horizon, mixture = mix, to_named_tuple = c_fields, device = device)
                     t0_c = seed_h - 1
-                    if exists(cam):
-                        obs_f = rearrange(pack_obs(cb.state[:, :t0_c + 1], cb.sensor[:, :t0_c + 1].float() / 255., n_extra), 'b w d -> b (w d)')
-                        act_f = rearrange(cb.action[:, t0_c - policy.action_window : t0_c], 'b w d -> b (w d)')
-                        tg, mk = contact_head.targets(cb.contacts[:, t0_c : t0_c + contact_head.horizon])
-                        ca_a = contact_head(policy.latent(cat((obs_f, act_f), dim = -1)), cb.action[:, t0_c], targets = tg, mask = mk)
-                        ca_critic = contact_head(critic.latent(cb.state[:, t0_c]), targets = tg, mask = mk, critic = True)
+                    win_h = t0_c + contact_head.horizon
+                    if contact_censored_windows:
+                        cb = buf.sample(
+                            int(batch_size * 1.25), horizon = win_h,
+                            strict_horizon = False, return_mask = True,
+                            mixture = mix, fields = c_fields, device = device
+                        )
+                        v_idx = torch.nonzero(cb['_lens'] >= seed_h, as_tuple = True)[0][:batch_size]
+                        if v_idx.numel() > 0:
+                            s_cb = cb['state'][v_idx]
+                            a_cb = cb['action'][v_idx]
+                            c_cb = cb['contacts'][v_idx, t0_c : win_h]
+                            if exists(contact_ch_slice):
+                                c_cb = c_cb[..., contact_ch_slice]
+                            sm_cb = cb['_mask'][v_idx, t0_c : win_h]
+                            tg, mk = contact_head.targets(c_cb, step_mask = sm_cb)
+                            if exists(cam):
+                                obs_f = rearrange(pack_obs(s_cb[:, :t0_c + 1], cb['sensor'][v_idx, :t0_c + 1].float() / 255., n_extra), 'b w d -> b (w d)')
+                                act_f = rearrange(a_cb[:, t0_c - policy.action_window : t0_c], 'b w d -> b (w d)')
+                                ca_a = contact_head(policy.latent(cat((obs_f, act_f), dim = -1)), a_cb[:, t0_c], targets = tg, mask = mk)
+                                ca_critic = contact_head(critic.latent(s_cb[:, t0_c]), targets = tg, mask = mk, critic = True)
+                            else:
+                                feat = rearrange(pack_obs(s_cb[:, :t0_c + 1], None, n_extra), 'b w d -> b (w d)')
+                                act_f = rearrange(a_cb[:, t0_c - policy.action_window : t0_c], 'b w d -> b (w d)')
+                                ca_a = contact_head(policy.latent(cat((feat, act_f), dim = -1)), a_cb[:, t0_c], targets = tg, mask = mk)
+                                ca_critic = contact_head(critic.latent(s_cb[:, t0_c]), targets = tg, mask = mk, critic = True)
+                            actor_opt.zero_grad(set_to_none = True)
+                            (contact_aux_weight * ca_a).backward()
+                            clip_grad_norm_(params, 1.)
+                            actor_opt.step()
                     else:
-                        ca_a, ca_critic, _ = contact_head.actor_critic_losses(supermimic, cb.state, cb.action, cb.contacts, t0 = t0_c)
-                    actor_opt.zero_grad(set_to_none = True)
-                    (contact_aux_weight * ca_a).backward()
-                    clip_grad_norm_(params, 1.)
-                    actor_opt.step()
+                        cb = buf.sample(batch_size, horizon = seed_h + contact_head.horizon, mixture = mix, to_named_tuple = c_fields, device = device)
+                        c_cb = cb.contacts[:, t0_c : win_h]
+                        if exists(contact_ch_slice):
+                            c_cb = c_cb[..., contact_ch_slice]
+                        if exists(cam):
+                            obs_f = rearrange(pack_obs(cb.state[:, :t0_c + 1], cb.sensor[:, :t0_c + 1].float() / 255., n_extra), 'b w d -> b (w d)')
+                            act_f = rearrange(cb.action[:, t0_c - policy.action_window : t0_c], 'b w d -> b (w d)')
+                            tg, mk = contact_head.targets(c_cb)
+                            ca_a = contact_head(policy.latent(cat((obs_f, act_f), dim = -1)), cb.action[:, t0_c], targets = tg, mask = mk)
+                            ca_critic = contact_head(critic.latent(cb.state[:, t0_c]), targets = tg, mask = mk, critic = True)
+                        else:
+                            ca_a, ca_critic, _ = contact_head.actor_critic_losses(supermimic, cb.state, cb.action, cb.contacts, t0 = t0_c)
+                        actor_opt.zero_grad(set_to_none = True)
+                        (contact_aux_weight * ca_a).backward()
+                        clip_grad_norm_(params, 1.)
+                        actor_opt.step()
                 except ValueError:
                     pass
 
@@ -2489,6 +2532,8 @@ def train_ppo_cotrain(
     cam: NeuralSpiderCam | None = None,
     contact_head: AnticipatoryContactHead | None = None,
     contact_aux_weight: float = 0.08,
+    contact_ch_slice: slice | None = None,
+    contact_censored_windows: bool = True,
     emp: EmpowermentOracle | None = None,
     cotrain: bool = True,
     cotrain_stop_frac: float = 0.65,
@@ -2635,16 +2680,34 @@ def train_ppo_cotrain(
 
         c_tgts = c_msk = None
         if exists(contact_head):
-            tg_list, mk_list = [], []
-            for e in range(N):
-                tg, mk = contact_head.targets(conts_buf[:, e])
+            c_src = conts_buf[..., contact_ch_slice] if exists(contact_ch_slice) else conts_buf
+            h_c = contact_head.horizon
+            if contact_censored_windows:
+                c_win = torch.zeros((T, N, h_c, c_src.shape[-1]), dtype = c_src.dtype)
+                sm_win = torch.zeros((T, N, h_c), dtype = torch.bool)
                 for t in range(T):
-                    if dones_buf[t : min(T, t + contact_head.horizon), e].any():
-                        mk[t] = False
-                tg_list.append(tg)
-                mk_list.append(mk)
-            c_tgts = torch.stack(tg_list, dim = 1).reshape(-1, contact_head.num_bins, envs.num_contacts)
-            c_msk = torch.stack(mk_list, dim = 1).reshape(-1, contact_head.num_bins)
+                    k_max = min(h_c, T - t)
+                    c_win[t, :, :k_max] = c_src[t : t + k_max].transpose(0, 1)
+                    d_slice = dones_buf[t : t + k_max].transpose(0, 1) > 0.5
+                    prior_done = torch.zeros_like(d_slice)
+                    if k_max > 1:
+                        prior_done[:, 1:] = d_slice[:, :-1].cummax(dim = 1).values
+                    sm_win[t, :, :k_max] = ~prior_done
+                c_tgts, c_msk = contact_head.targets(
+                    c_win.reshape(T * N, h_c, c_src.shape[-1]),
+                    step_mask = sm_win.reshape(T * N, h_c),
+                )
+            else:
+                tg_list, mk_list = [], []
+                for e in range(N):
+                    tg, mk = contact_head.targets(c_src[:, e])
+                    for t in range(T):
+                        if dones_buf[t : min(T, t + h_c), e].any():
+                            mk[t] = 0 if contact_head.first_contact else False
+                    tg_list.append(tg)
+                    mk_list.append(mk)
+                c_tgts = torch.stack(tg_list, dim = 1).reshape(T * N, *tg_list[0].shape[1:])
+                c_msk = torch.stack(mk_list, dim = 1).reshape(T * N, *mk_list[0].shape[1:])
 
         if use_bptt and exists(buf) and len(buf) >= 512:
             n_wm = 50 if it == 1 else 12
@@ -2747,11 +2810,15 @@ def _run_training(
     seed: int = 42,
     use_contact_aux: bool = True,
     contact_aux_weight: float = 0.08,
+    contact_first_contact: bool = True,
+    contact_channels: str = 'all',
+    contact_censored_windows: bool = True,
     warmstart_from: str | None = None,
     cotrain_stop_frac: float = 0.65,
     bptt_updates: int = 2,
     freeze_tapped_sensor: bool = False,
     eval_every: int = 65,
+    save_video: bool = True,
     device: str | None = None
 ) -> dict:
     assert algo in ('supermimic', 'ppo', 'cotrain')
@@ -2841,13 +2908,28 @@ def _run_training(
         discount_factor = 0.99, observation_noise_scale = 0., use_median_grad_clip = True
     ).to(dev) if use_wm else None
 
+    assert contact_channels in ('all', 'ball', 'ball_hit')
+    contact_ch_slice = None if contact_channels == 'all' else (slice(2, 4) if contact_channels == 'ball' else slice(2, 3))
+    n_aux_ch = envs.num_contacts if contact_channels == 'all' else (2 if contact_channels == 'ball' else 1)
+    n_aux_feet = 2 if contact_channels == 'all' else n_aux_ch
+
     contact_head = (
         AnticipatoryContactHead(
             dim = policy.dim_hidden, num_actions = policy.dim_action,
-            num_contacts = envs.num_contacts, bin_width = task.contact_bin_width, dim_critic = critic.dim_hidden
+            num_contacts = n_aux_ch, num_feet = n_aux_feet,
+            bin_width = task.contact_bin_width,
+            first_contact = contact_first_contact,
+            dim_critic = critic.dim_hidden
         ).to(dev)
         if (not is_cmd and use_contact_aux) else None
     )
+    if exists(contact_head):
+        print(
+            f'[{task.name}] contact_aux: ch={contact_channels}({n_aux_ch}), fc={contact_first_contact}, '
+            f'bins={contact_head.num_bins}x{contact_head.bin_width}, cens={contact_censored_windows}, '
+            f'params={sum(p.numel() for p in contact_head.parameters()):,}',
+            flush = True,
+        )
 
     best_score, best_metrics, history, streak = -1e9, {}, [], 0
 
@@ -2878,6 +2960,7 @@ def _run_training(
             train_wm_bptt(
                 policy, task, envs, wm, critic, reward_fn, supermimic,
                 cam = cam, contact_head = contact_head, contact_aux_weight = contact_aux_weight,
+                contact_ch_slice = contact_ch_slice, contact_censored_windows = contact_censored_windows,
                 emp = emp, warmstart = exists(warmstart_from), same_resume = same_resume,
                 iters = iters, eval_every = eval_every, eval_and_save = eval_and_save, device = dev
             )
@@ -2885,7 +2968,9 @@ def _run_training(
             train_ppo_cotrain(
                 policy, task, envs, critic, reward_fn,
                 world_model = wm, supermimic = supermimic, cam = cam,
-                contact_head = contact_head, contact_aux_weight = contact_aux_weight, emp = emp,
+                contact_head = contact_head, contact_aux_weight = contact_aux_weight,
+                contact_ch_slice = contact_ch_slice, contact_censored_windows = contact_censored_windows,
+                emp = emp,
                 cotrain = (algo == 'cotrain'), cotrain_stop_frac = cotrain_stop_frac, bptt_updates = bptt_updates,
                 warmstart = exists(warmstart_from), same_resume = same_resume,
                 iters = iters, rollout_steps = rollout_steps, eval_every = eval_every,
@@ -2893,7 +2978,7 @@ def _run_training(
             )
 
         ckpt_file = out_dir / ('commander.pt' if is_cmd else 'policy.pt')
-        if ckpt_file.exists():
+        if save_video and ckpt_file.exists():
             loader = load_commander if is_cmd else load_skill
             best_pol, _, _ = loader(out_dir, device = dev, sensor_encoder_factory = make_sensor_encoder)
             evaluate_policy(model, task, best_pol, dev, skills_root = root, cam_rig = cam_rig, render_path = out_dir / 'eval.mp4', seed = 99_000)
@@ -2915,10 +3000,14 @@ def train(
     seed: int = 42,
     use_contact_aux: bool = True,
     contact_aux_weight: float = 0.08,
+    contact_first_contact: bool = True,
+    contact_channels: str = 'all',
+    contact_censored_windows: bool = True,
     warmstart_from: str | None = None,
     cotrain_stop_frac: float = 0.65,
     bptt_updates: int = 2,
     eval_every: int = 65,
+    save_video: bool = True,
     device: str | None = None,
     **task_kwargs
 ):
@@ -2926,9 +3015,13 @@ def train(
         resolve_task(task, TASKS, **task_kwargs),
         algo = algo, skills_root = skills_root, iters = iters, num_envs = num_envs,
         rollout_steps = rollout_steps, seed = seed, use_contact_aux = use_contact_aux,
-        contact_aux_weight = contact_aux_weight, warmstart_from = warmstart_from,
+        contact_aux_weight = contact_aux_weight,
+        contact_first_contact = contact_first_contact,
+        contact_channels = contact_channels,
+        contact_censored_windows = contact_censored_windows,
+        warmstart_from = warmstart_from,
         cotrain_stop_frac = cotrain_stop_frac, bptt_updates = bptt_updates,
-        eval_every = eval_every, device = device
+        eval_every = eval_every, save_video = save_video, device = device
     )
 
 def train_commander(

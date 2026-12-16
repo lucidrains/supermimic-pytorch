@@ -617,6 +617,10 @@ def train(
     contact_num_bins = 4,
     contact_bin_width = 5,
     contact_bin_mode = 'any',
+    contact_first_contact = True,
+    contact_competitive = False,
+    contact_zero_tail_logit = False,
+    contact_onset_only = False,
     contact_aux_updates = 4,
     contact_aux_lr = 3e-4,
     device: str | None = None,
@@ -742,12 +746,21 @@ def train(
             num_bins = contact_num_bins,
             bin_width = contact_bin_width,
             bin_mode = contact_bin_mode,
+            first_contact = contact_first_contact,
+            competitive = contact_competitive,
+            zero_tail_logit = contact_zero_tail_logit,
+            onset_only = contact_onset_only,
             num_feet = NUM_FEET,
         ).to(dev)
         contact_opt = AdamW(contact_head.parameters(), lr = contact_aux_lr, weight_decay = 0.)
+        fc_mode = 'competitive' if contact_competitive else 'hazard'
+        fc_tag = (
+            f', first_contact({fc_mode}{"_z0" if contact_zero_tail_logit else ""}{"_onset" if contact_onset_only else ""})'
+            if contact_first_contact else ''
+        )
         print(
             f'[MicroDuck] anticipatory contact aux: {NUM_FEET} feet, '
-            f'{contact_num_bins} bins x {contact_bin_width} steps ({contact_head.horizon * STEP_DT:.2f}s), weight {contact_aux_weight}',
+            f'{contact_num_bins} bins x {contact_bin_width} steps ({contact_head.horizon * STEP_DT:.2f}s){fc_tag}, weight {contact_aux_weight}',
             flush = True,
         )
 
