@@ -163,6 +163,27 @@ $ uv run train_microduck_dodge.py --use_contact_aux
 
 <a href="./assets/microduck/microduck_dodge.mp4"><img src="./assets/microduck/microduck_dodge.webp" width="700px"></img></a>
 
+MicroDuck stereo head-search (`look_ball`) - trains a recurrent 2-eye stereo GRU skill (`microduck_skills/look_ball.py`) with `AR(1)` correlated PPO exploration and a minimal gaze-lock + stillness + balance reward so the duck emergently swivels its head to find and track an out-of-FOV ball while keeping its body and feet planted:
+
+```bash
+$ uv run train_microduck_skill.py train --task look_ball --algo ppo --use_contact_aux=False
+$ uv run train_microduck_skill.py eval_skill --task look_ball
+```
+
+<a href="./assets/microduck/microduck_look_ball.mp4"><img src="./assets/microduck/microduck_look_ball.webp" width="700px"></img></a>
+
+### MicroDuck 1v1 Self-Play Soccer
+
+1v1 stereovision soccer self-play (`train_microduck_soccer.py`) - trains a 2.5 Hz onboard-only 2-eye stereo GRU commander over 9 MicroDuck skills (`sprint`, `standup`, `kick`, `strafe`, `chase_ball`, `dribble`, `orbit_ball`, `spin`, `look_ball`) with `SuperMimic` macro world-model BPTT, `x-ppo` HPO, and an Elo-PFSP self-play league:
+
+```bash
+$ uv run train_microduck_skill.py train --task chase_ball --algo ppo --warmstart_from ./skills/gait
+$ uv run train_microduck_soccer.py harden_skills
+$ uv run train_microduck_soccer.py train
+```
+
+<a href="./assets/microduck/microduck_soccer.mp4"><img src="./assets/microduck/microduck_soccer.webp" width="700px"></img></a>
+
 ### Wonik Allegro
 
 [Wonik Allegro](https://github.com/google-deepmind/mujoco_menagerie/tree/main/wonik_allegro) 6-DoF SE(3) in-hand rotation from scratch - co-trains PPO + PCGrad(WM-BPTT), then polishes with pure PPO (`cube`: `ret 152.7` / `+3.87` mean revs at `100%` survival vs `+1.20` for pure PPO in `1.4M` steps). Pass `--distill-vision` to distill into a 3-camera `48x48` [VisionSimba](https://pypi.org/project/x-mlps-pytorch/) student via [DaggerDistiller](https://pypi.org/project/x-ppo/) (`+3.87` revs, `100%` survival in `107k` steps), or `--shape` for additional polyhedra (`icosahedron` `+5.31`, `tri_prism` `+2.86`, `tetrahedron` `+2.29`, all `100%` survival):

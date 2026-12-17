@@ -21,12 +21,14 @@
 # ///
 
 """
-Unified MicroDuck skill & commander harness (gait, standup, dodge, spin, or any external Task -> commander).
+Unified MicroDuck skill & commander harness (gait, standup, dodge, spin, stereo soccer skills, or external Task -> commander).
 
   uv run train_microduck_skill.py train --task gait --algo supermimic
   uv run train_microduck_skill.py train --task standup --algo supermimic
   uv run train_microduck_skill.py train --task dodge --algo cotrain --warmstart_from ./skills/gait
   uv run train_microduck_skill.py train --task spin --algo supermimic
+  uv run train_microduck_skill.py train --task chase_ball --algo ppo --warmstart_from ./skills/gait
+  uv run train_microduck_skill.py train --task kick --algo ppo --warmstart_from ./skills/gait
   uv run train_microduck_skill.py train --task ./my_skill.py:MyTask --algo supermimic
   uv run train_microduck_skill.py train_commander --task gauntlet --skills gait,standup,dodge
   uv run train_microduck_skill.py merge --skills gait,standup,dodge --method ties
@@ -46,6 +48,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -64,7 +67,7 @@ from torch.nn.utils import clip_grad_norm_, clip_grad_value_
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from einops import rearrange, reduce
+from einops import einsum, pack, rearrange, reduce, repeat, unpack
 from ema_pytorch import EMA
 from memmap_replay_buffer import StreamReplayBuffer
 from torch_einops_utils import frozen, temp_eval
@@ -101,6 +104,7 @@ PHYSICS_DT = 1. / (CONTROL_HZ * N_SUBSTEPS)
 STEP_DT = PHYSICS_DT * N_SUBSTEPS
 
 ACTION_SCALE = 1.
+HEAD_LOOK_ACTION_SCALE = (0.35,) * 5 + (0.80, 1.00, 2.65, 0.40) + (0.35,) * 5
 KP_MULT = 3.
 KV = 0.1
 
@@ -150,6 +154,22 @@ SPIDER_CFG = dict(
 SPIDER_H = SPIDER_CFG['eye_h']
 SPIDER_W = SPIDER_CFG['num_eyes'] * SPIDER_CFG['eye_w']
 SPIDER_DIM = 3 * SPIDER_H * SPIDER_W
+
+STEREO_CFG = dict(
+    num_eyes = 2,
+    eye_h = 24,
+    eye_w = 32,
+    fov = 92.,
+    baseline = 0.070,
+    pitch_deg = 20.,
+    supersample = 2,
+    vis_window = 2,
+    dim_embed = 64,
+    render_every = 5,   # 10 Hz stereo refresh (matches soccer arena)
+)
+STEREO_H = STEREO_CFG['eye_h']
+STEREO_W = STEREO_CFG['num_eyes'] * STEREO_CFG['eye_w']
+STEREO_DIM = 3 * STEREO_H * STEREO_W
 
 BALL_RADIUS = 0.055
 BALL_MASS = 0.12
@@ -224,10 +244,10 @@ def action_smoothness(actions: Tensor, past_actions: Tensor | None = None) -> tu
     if exists(past_actions) and past_actions.shape[1] >= 2:
         prev = past_actions[:, -2:]
     else:
-        prev = actions[:, :1].expand(-1, 2, -1)
+        prev = repeat(actions[:, :1], 'b 1 d -> b 2 d')
     seq = cat((prev, actions), dim = 1)
-    da = (seq[:, 2:] - seq[:, 1:-1]).square().mean(dim = -1)
-    d2a = (seq[:, 2:] - 2. * seq[:, 1:-1] + seq[:, :-2]).square().mean(dim = -1)
+    da = reduce((seq[:, 2:] - seq[:, 1:-1]).square(), '... d -> ...', 'mean')
+    d2a = reduce((seq[:, 2:] - 2. * seq[:, 1:-1] + seq[:, :-2]).square(), '... d -> ...', 'mean')
     return da, d2a
 
 def ep_mean(episodes: list[dict], key: str) -> float:
@@ -247,7 +267,8 @@ def xy_stay_reward(
     if ts.shape[-1] < 2:
         z = gate * 0.
         return z, z
-    xy_sq = ts[..., :2].square().sum(dim = -1)
+    xy = ts[..., :2]
+    xy_sq = einsum(xy, xy, '... d, ... d -> ...')
     bonus = gate * (w_tight * torch.exp(-xy_sq / sig_tight) + w_wide * torch.exp(-xy_sq / sig_wide))
     return bonus - w_pen * torch.tanh(xy_sq / pen_scale), xy_sq
 
@@ -265,10 +286,10 @@ def smooth_penalty(
     w_d2a = 2.,
     w_act = 0.04
 ) -> Tensor:
-    r = -w_dq * dq.square().mean(dim = -1)
+    r = -w_dq * reduce(dq.square(), '... d -> ...', 'mean')
     if exists(actions):
         da, d2a = action_smoothness(actions, past_actions)
-        r = r - w_da * da - w_d2a * d2a - w_act * actions.square().mean(dim = -1)
+        r = r - w_da * da - w_d2a * d2a - w_act * reduce(actions.square(), '... d -> ...', 'mean')
     return r
 
 def alternating_stride(
@@ -282,10 +303,10 @@ def alternating_stride(
     clear = (foot_z / clear_h).clamp(0., 1.)
     single = clear * (1. - clear.flip(-1))
     sustained = rearrange(F.avg_pool1d(rearrange(single, 'b t f -> b f t'), 7, stride = 1, padding = 3), 'b f t -> b t f')
-    lr_mean = clear.mean(dim = 1, keepdim = True)
+    lr_mean = reduce(clear, 'b t f -> b 1 f', 'mean')
     bonus = (
-        w_sustained * sustained.sum(dim = -1)
-        + w_min * lr_mean.min(dim = -1).values
+        w_sustained * reduce(sustained, '... f -> ...', 'sum')
+        + w_min * reduce(lr_mean, '... f -> ...', 'min')
         - w_sym * (lr_mean[..., 0] - lr_mean[..., 1]).square()
     )
     return clear, bonus
@@ -355,9 +376,11 @@ def ensure_microduck_dir() -> Path:
     subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/pollen-robotics/microduck_rl', str(target)], check = True)
     return here.parent / rel
 
-def compile_microduck_model(*, use_vision: bool = False, build_spec = None) -> mujoco.MjModel:
+def compile_microduck_model(*, use_vision: bool = False, use_stereo_vision: bool = False, build_spec = None) -> mujoco.MjModel:
     spec = mujoco.MjSpec.from_file(str(ensure_microduck_dir() / 'scene.xml'))
-    if use_vision:
+    if use_stereo_vision:
+        attach_stereo_eyes(spec)
+    elif use_vision:
         attach_spider_eyes(spec)
     if exists(build_spec):
         build_spec(spec)
@@ -672,12 +695,14 @@ def extract_ball_state(model: mujoco.MjModel, d: mujoco.MjData, ball: SimpleName
     ], dtype = np.float32)
 
 def ball_threat(rel_xy: Tensor, vel_xy: Tensor, lin_xy: Tensor, min_d: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    dist_xy = (rel_xy.square().sum(dim = -1) + 1e-6).sqrt()
-    closing = -(vel_xy * rel_xy).sum(dim = -1) / dist_xy
-    v_sq = vel_xy.square().sum(dim = -1) + 1e-4
-    t_ca = (-(rel_xy * vel_xy).sum(dim = -1) / v_sq).clamp(0., 1.3)
-    miss_d = ((rel_xy + t_ca.unsqueeze(-1) * vel_xy).square().sum(dim = -1) + 1e-6).sqrt()
-    u_dir = vel_xy / v_sq.sqrt().unsqueeze(-1)
+    dist_xy = (einsum(rel_xy, rel_xy, '... d, ... d -> ...') + 1e-6).sqrt()
+    rv_dot = einsum(rel_xy, vel_xy, '... d, ... d -> ...')
+    closing = -rv_dot / dist_xy
+    v_sq = einsum(vel_xy, vel_xy, '... d, ... d -> ...') + 1e-4
+    t_ca = (-rv_dot / v_sq).clamp(0., 1.3)
+    miss_xy = rel_xy + rearrange(t_ca, '... -> ... 1') * vel_xy
+    miss_d = (einsum(miss_xy, miss_xy, '... d, ... d -> ...') + 1e-6).sqrt()
+    u_dir = vel_xy / rearrange(v_sq.sqrt(), '... -> ... 1')
     v_perp = (lin_xy[..., 0] * (-u_dir[..., 1]) + lin_xy[..., 1] * u_dir[..., 0]).abs()
     threat = torch.sigmoid((closing - 0.35) * 6.) * torch.sigmoid((1.85 - min_d) * 4.5)
     return threat, miss_d, v_perp
@@ -720,7 +745,7 @@ def _spider_az_grid(num_eyes: int, eye_w: int, fov: float, device = None, dtype 
     half = 0.5 * math.radians(fov)
     local = torch.linspace(half, -half, eye_w, device = device, dtype = dtype)
     az = cat([2. * math.pi * k / num_eyes + local for k in range(num_eyes)], dim = 0)
-    return torch.cos(az).view(1, 1, num_eyes * eye_w), torch.sin(az).view(1, 1, num_eyes * eye_w)
+    return rearrange(torch.cos(az), 'w -> 1 1 w'), rearrange(torch.sin(az), 'w -> 1 1 w')
 
 def attach_spider_eyes(spec: mujoco.MjSpec):
     head = spec.body('jaw_soft')
@@ -868,7 +893,7 @@ class SpiderEyesRig:
             hwc = np.asarray(pano, dtype = np.float32)[:n]
 
         self.last_hwc = hwc
-        return np.ascontiguousarray(hwc.transpose(0, 3, 1, 2)).reshape(n, -1)
+        return np.ascontiguousarray(rearrange(hwc, 'n h w c -> n (c h w)'))
 
 def extract_spider_cues(
     pano_flat: Tensor,
@@ -879,27 +904,29 @@ def extract_spider_cues(
     sin_az: Tensor | None = None,
     v_grid: Tensor | None = None
 ) -> Tensor:
-    lead = pano_flat.shape[:-1]
-    img = pano_flat.reshape(-1, 3, pano_h, pano_w)
+    flat, ps = pack([pano_flat], '* d')
+    img = rearrange(flat, 'b (c h w) -> b c h w', c = 3, h = pano_h, w = pano_w)
 
     if not exists(cos_az):
         n_eyes = max(1, pano_w // pano_h)
         cos_az, sin_az = _spider_az_grid(n_eyes, pano_w // n_eyes, SPIDER_CFG['fov'], img.device, img.dtype)
     if not exists(v_grid):
-        v_grid = torch.linspace(-1., 1., pano_h, device = img.device, dtype = img.dtype).view(1, pano_h, 1)
+        v_grid = rearrange(torch.linspace(-1., 1., pano_h, device = img.device, dtype = img.dtype), 'h -> 1 h 1')
 
     mask = torch.sigmoid(24. * ((img[:, 0] - img[:, 2]) - 0.40)) * torch.sigmoid(24. * ((img[:, 0] - img[:, 1]) - 0.16))
-    mass = mask.sum(dim = (-2, -1))
+    mass = reduce(mask, 'b h w -> b', 'sum')
     denom = mass + 0.15
 
-    return torch.stack((
+    cues = torch.stack((
         mass / denom,
-        (mask * sin_az).sum(dim = (-2, -1)) / denom,
-        (mask * cos_az).sum(dim = (-2, -1)) / denom,
-        (mask * v_grid).sum(dim = (-2, -1)) / denom,
+        reduce(mask * sin_az, 'b h w -> b', 'sum') / denom,
+        reduce(mask * cos_az, 'b h w -> b', 'sum') / denom,
+        reduce(mask * v_grid, 'b h w -> b', 'sum') / denom,
         torch.log1p(mass) / 3.5,
-        mask.amax(dim = (-2, -1))
-    ), dim = -1).reshape(*lead, 6)
+        reduce(mask, 'b h w -> b', 'max')
+    ), dim = -1)
+    cues, = unpack(cues, ps, '* f')
+    return cues
 
 class SpiderEyesEncoder(Module):
     def __init__(
@@ -920,7 +947,7 @@ class SpiderEyesEncoder(Module):
         cos_az, sin_az = _spider_az_grid(num_eyes, eye_w, fov)
         self.register_buffer('cos_az', cos_az, persistent = False)
         self.register_buffer('sin_az', sin_az, persistent = False)
-        self.register_buffer('v_grid', torch.linspace(-1., 1., eye_h).view(1, eye_h, 1), persistent = False)
+        self.register_buffer('v_grid', rearrange(torch.linspace(-1., 1., eye_h), 'h -> 1 h 1'), persistent = False)
 
         self.conv1 = Conv2d(vis_window * 3, 24, kernel_size = (3, 5), stride = (2, 2), padding = (1, 0))
         self.conv2 = Conv2d(24, 48, kernel_size = (3, 5), stride = (2, 2), padding = (1, 0))
@@ -940,7 +967,7 @@ class SpiderEyesEncoder(Module):
         )
         both_vis = (cues[:, -1, 0] * cues[:, -2, 0]).unsqueeze(-1)
         loom = (cues[:, -1, 1:5] - cues[:, -2, 1:5]) * both_vis
-        cue_feat = self.cue_mlp(cat((cues.reshape(recent.shape[0], -1), loom), dim = -1))
+        cue_feat = self.cue_mlp(cat((rearrange(cues, 'b w f -> b (w f)'), loom), dim = -1))
 
         h = rearrange(recent, 'b w (c h wp) -> b (w c) h wp', c = 3, h = self.pano_h, wp = self.pano_w)
         for conv, pad_w in ((self.conv1, 2), (self.conv2, 2), (self.conv3, 1)):
@@ -973,8 +1000,253 @@ def spider_cam_loss(pred_flat: Tensor, tgt_u8: Tensor) -> tuple[Tensor, float]:
         fg = float(diff.square()[fg_mask].mean() if fg_mask.any() else diff.square().mean())
     return px_loss + 0.45 * cue_loss, fg
 
+def attach_stereo_eyes(spec: mujoco.MjSpec):
+    """Attach head-mounted 2-eye stereo RGB rig matching `train_microduck_soccer.py` pixel-for-pixel."""
+    head = spec.body('jaw_soft')
+    p = math.radians(STEREO_CFG['pitch_deg'])
+    d_w = np.array([math.cos(p), 0., -math.sin(p)], dtype = np.float64)
+    r_w = np.cross(d_w, WORLD_UP)
+    r_w /= np.linalg.norm(r_w)
+    u_w = np.cross(r_w, d_w)
+    quat = np.zeros(4, dtype = np.float64)
+    mujoco.mju_mat2Quat(quat, (HEAD_ROT_STAND.T @ np.column_stack([r_w, u_w, -d_w])).reshape(-1))
+
+    half_b = 0.5 * STEREO_CFG['baseline']
+    for k, sy in enumerate((+half_b, -half_b)):
+        cam = head.add_camera()
+        cam.name = f'stereo_eye_{k}'
+        cam.pos[:] = HEAD_ROT_STAND.T @ np.array([0.076, sy, 0.022])
+        cam.quat[:] = quat
+        cam.fovy = STEREO_CFG['fov']
+        for tag, off_x, rad, rgba in (
+            (f'stereo_housing_{k}', -0.004, 0.0085, [0.10, 0.12, 0.16, 1.]),
+            (f'stereo_lens_{k}',     0.001, 0.0058, [0.08, 0.90, 0.96, 1.])
+        ):
+            g = head.add_geom()
+            g.name = tag
+            g.type = mujoco.mjtGeom.mjGEOM_SPHERE
+            g.pos[:] = HEAD_ROT_STAND.T @ np.array([0.076 + off_x, sy, 0.022])
+            g.size[:] = [rad, 0., 0.]
+            g.rgba[:] = rgba
+            g.contype = g.conaffinity = 0
+            g.density = 0.
+
+class StereoEyesRig:
+    """Metal GPU 2-eye stereo RGB renderer matching soccer turf, walls, opponents & orange ball."""
+    def __init__(
+        self,
+        model: mujoco.MjModel,
+        max_worlds: int,
+        color_overrides: dict | None = None,
+        render_every: int = STEREO_CFG['render_every']
+    ):
+        self.max_worlds = int(max_worlds)
+        self.num_eyes = STEREO_CFG['num_eyes']
+        self.eye_h = STEREO_CFG['eye_h']
+        self.eye_w = STEREO_CFG['eye_w']
+        self.ss = STEREO_CFG['supersample']
+        self.render_every = max(1, int(render_every))
+        self.last_hwc: np.ndarray | None = None
+
+        try:
+            import mlx.core as mx
+            from mujoco_warp.mps.robot import BatchedEngine
+            self._mx, self._metal = mx, True
+        except ImportError:
+            self._mx, self._metal = None, False
+            self._cpu_ren = mujoco.Renderer(model, height = self.eye_h, width = self.eye_w)
+            return
+
+        supported = {int(getattr(mujoco.mjtGeom, f'mjGEOM_{t}')) for t in ('PLANE', 'SPHERE', 'CAPSULE', 'BOX')}
+        scene_prefixes = ('ball', 'soccer_ball', 'obs_', 'target')
+        robot_bodies = {
+            b for b in range(1, model.nbody)
+            if not (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, b) or '').startswith(scene_prefixes)
+        }
+        overrides = color_overrides or {}
+        gids, rgbas = [], []
+        for g in range(model.ngeom):
+            if int(model.geom_type[g]) not in supported or int(model.geom_bodyid[g]) in robot_bodies:
+                continue
+            name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) or ''
+            if name in overrides:
+                col = list(overrides[name])
+            elif name == 'floor':
+                col = [0.16, 0.36, 0.22, 1.]
+            elif model.geom_rgba[g, 3] > 0.01:
+                col = list(model.geom_rgba[g])
+            else:
+                continue
+            gids.append(g)
+            rgbas.append(col)
+
+        ren_model = copy.copy(model)
+        ren_model.geom_contype[:] = 0
+        ren_model.geom_conaffinity[:] = 0
+        self.eng = BatchedEngine(ren_model, nworld = self.max_worlds, coop = True, tree = False)
+        self.eng._mbf_dirty = False
+
+        rgba_arr = np.array(rgbas, dtype = np.float32)
+        self.renderers = [
+            self.eng.make_renderer(
+                model,
+                camera = f'stereo_eye_{k}',
+                width = self.eye_w * self.ss,
+                height = self.eye_h * self.ss,
+                geom_ids = gids,
+                geom_rgba = rgba_arr,
+                checker_scale = 3.,
+                checker_rgb1 = (0.16, 0.36, 0.22),
+                checker_rgb2 = (0.13, 0.30, 0.18),
+                light_dir = (0., 0., 1.),
+                ambient = 0.55,
+                diffuse = 0.25,
+                headlight = 0.45,
+                haze_dist = 8.
+            )
+            for k in range(self.num_eyes)
+        ]
+
+    def _downsample(self, rgb):
+        mx, s = self._mx, self.ss
+        if s <= 1:
+            return rgb
+        blk = rgb.reshape(rgb.shape[0], self.eye_h, s, self.eye_w, s, 3).transpose(0, 1, 3, 2, 4, 5)
+        blk = blk.reshape(rgb.shape[0], self.eye_h, self.eye_w, s * s, 3)
+        chroma = mx.max(blk, axis = -1) - mx.min(blk, axis = -1)
+        warm = blk[..., 0] - blk[..., 2]
+        score = mx.maximum(chroma, 1.5 * warm)
+        idx = mx.argmax(score, axis = -1)[..., None, None]
+        return mx.take_along_axis(blk, idx, axis = 3)[..., 0, :]
+
+    def render(self, datas: list[mujoco.MjData]) -> np.ndarray:
+        n = len(datas)
+        if not self._metal:
+            hwc = np.empty((n, STEREO_H, STEREO_W, 3), dtype = np.float32)
+            for i, d in enumerate(datas):
+                eyes = []
+                for k in range(self.num_eyes):
+                    self._cpu_ren.update_scene(d, camera = f'stereo_eye_{k}')
+                    eyes.append(self._cpu_ren.render().astype(np.float32) / 255.)
+                hwc[i] = np.concatenate(eyes, axis = 1)
+        else:
+            mx = self._mx
+            pad = datas + [datas[-1]] * (self.max_worlds - n) if n < self.max_worlds else datas[:self.max_worlds]
+            self.eng.xpos = mx.array(np.stack([d.xpos for d in pad], 0).astype(np.float32))
+            self.eng.xmat = mx.array(np.stack([d.xmat.reshape(-1, 3, 3) for d in pad], 0).astype(np.float32))
+            self.eng.geom_xpos = mx.array(np.stack([d.geom_xpos for d in pad], 0).astype(np.float32))
+            self.eng.geom_xmat = mx.array(np.stack([d.geom_xmat.reshape(-1, 3, 3) for d in pad], 0).astype(np.float32))
+            self.eng._kin_dirty = False
+            pano = mx.concatenate([self._downsample(r.render(self.eng)) for r in self.renderers], axis = 2)
+            mx.eval(pano)
+            hwc = np.asarray(pano, dtype = np.float32)[:n]
+        self.last_hwc = hwc
+        return np.ascontiguousarray(rearrange(hwc, 'n h w c -> n (c h w)'))
+
+class StereoEyesEncoder(Module):
+    """Lightweight 2-eye stereovision obstacle/wall/ball encoder for 50 Hz MicroDuck skills."""
+
+    def __init__(
+        self,
+        *,
+        eye_h: int = STEREO_CFG['eye_h'],
+        eye_w: int = STEREO_CFG['eye_w'],
+        vis_window: int = STEREO_CFG['vis_window'],
+        dim_embed: int = STEREO_CFG['dim_embed']
+    ):
+        super().__init__()
+        self.eye_h = int(eye_h)
+        self.eye_w = int(eye_w)
+        self.vis_window = int(vis_window)
+
+        self.register_buffer('x_grid', rearrange(torch.linspace(-1., 1., eye_w), 'w -> 1 1 w'), persistent = False)
+        self.register_buffer('y_grid', rearrange(torch.linspace(-1., 1., eye_h), 'h -> 1 h 1'), persistent = False)
+
+        self.conv = Sequential(
+            Conv2d(vis_window * 6, 16, kernel_size = 3, stride = 2, padding = 1), SiLU(),
+            Conv2d(16, 32, kernel_size = 3, stride = 2, padding = 1), SiLU(),
+            Conv2d(32, 32, kernel_size = 3, stride = 2, padding = 1), SiLU()
+        )
+        self.cue_mlp = Sequential(Linear(18, 48), SiLU(), RMSNorm(48))
+        self.out_proj = Sequential(Linear(32 + 48, dim_embed), SiLU(), RMSNorm(dim_embed))
+
+    def _stereo_cues(self, left: Tensor, right: Tensor) -> Tensor:
+        xg, yg = self.x_grid, self.y_grid
+        w3 = self.eye_w // 3
+
+        def obj_cues(m_l: Tensor, m_r: Tensor) -> list[Tensor]:
+            ml = reduce(m_l, 'b h w -> b', 'sum')
+            mr = reduce(m_r, 'b h w -> b', 'sum')
+            dl, dr = ml + 0.15, mr + 0.15
+            xl = reduce(m_l * xg, 'b h w -> b', 'sum') / dl
+            xr = reduce(m_r * xg, 'b h w -> b', 'sum') / dr
+            yl = reduce(m_l * yg, 'b h w -> b', 'sum') / dl
+            disp = (xl - xr) * (ml / dl) * (mr / dr)
+            return [ml / dl, 0.5 * (xl + xr), yl, disp, torch.log1p(ml) / 4.]
+
+        def sector_prox(m_l: Tensor, m_r: Tensor) -> list[Tensor]:
+            mw = 0.5 * (m_l + m_r) * (0.5 + 0.5 * yg).clamp(min = 0.1)
+            slices = (slice(None, w3), slice(w3, 2 * w3), slice(2 * w3, None))
+            return [torch.log1p(reduce(mw[..., s], 'b h w -> b', 'sum')) / 4. for s in slices]
+
+        def wall_mask(im: Tensor) -> Tensor:
+            chroma = reduce(im, 'b c h w -> b h w', 'max') - reduce(im, 'b c h w -> b h w', 'min')
+            lum = reduce(im, 'b c h w -> b h w', 'mean')
+            return (
+                torch.sigmoid(24. * (0.14 - chroma))
+                * torch.sigmoid(18. * (lum - 0.35))
+                * torch.sigmoid(18. * (0.86 - lum))
+            )
+
+        ball_l, ball_r = [
+            torch.sigmoid(22. * (im[:, 0] - im[:, 2] - 0.42)) * torch.sigmoid(22. * (im[:, 0] - im[:, 1] - 0.16))
+            for im in (left, right)
+        ]
+        opp_l, opp_r = [
+            torch.sigmoid(20. * (im[:, 0] - im[:, 1] - 0.35)) * torch.sigmoid(20. * (im[:, 2] - im[:, 1] - 0.15))
+            for im in (left, right)
+        ]
+        tm_l, tm_r = [
+            torch.sigmoid(20. * (im[:, 0] - im[:, 2] - 0.35)) * torch.sigmoid(20. * (im[:, 1] - im[:, 2] - 0.30))
+            for im in (left, right)
+        ]
+
+        duck_l, duck_r = (opp_l + tm_l).clamp(0., 1.), (opp_r + tm_r).clamp(0., 1.)
+        wall_l, wall_r = wall_mask(left), wall_mask(right)
+
+        return torch.stack(
+            obj_cues(ball_l, ball_r)
+            + obj_cues(duck_l, duck_r)
+            + sector_prox(duck_l, duck_r)
+            + sector_prox(wall_l, wall_r)
+            + [
+                torch.log1p(reduce(opp_l, 'b h w -> b', 'sum')) / 4.,
+                torch.log1p(reduce(wall_l, 'b h w -> b', 'sum')) / 5.
+            ],
+            dim = -1
+        )
+
+    def forward(self, sensor_seq: Tensor) -> Tensor:
+        recent = sensor_seq[:, -self.vis_window:]
+        img = rearrange(recent, 'b w (c h wp) -> b w c h wp', c = 3, h = self.eye_h, wp = 2 * self.eye_w)
+        left_all, right_all = img[..., :self.eye_w], img[..., self.eye_w:]
+        cue_f = self.cue_mlp(self._stereo_cues(left_all[:, -1], right_all[:, -1]))
+        stacked = rearrange(cat((left_all, right_all), dim = 2), 'b w c2 h w0 -> b (w c2) h w0')
+        conv_f = reduce(self.conv(stacked), 'b c h w -> b c', 'mean')
+        return self.out_proj(cat((conv_f, cue_f), dim = -1))
+
 def make_sensor_encoder(spec: SkillSpec | CommanderSpec) -> Module | None:
-    if spec.dim_sensor <= 0 or spec.sensor_type != 'spider_eyes':
+    if spec.dim_sensor <= 0:
+        return None
+    if spec.sensor_type == 'stereo_eyes':
+        c = {**STEREO_CFG, **spec.sensor_cfg}
+        return StereoEyesEncoder(
+            eye_h = int(c['eye_h']),
+            eye_w = int(c['eye_w']),
+            vis_window = int(c['vis_window']),
+            dim_embed = int(c['dim_embed'])
+        )
+    if spec.sensor_type != 'spider_eyes':
         return None
     c = {**SPIDER_CFG, **spec.sensor_cfg}
     return SpiderEyesEncoder(
@@ -1023,7 +1295,7 @@ def _eval_emp_chunk(chunk: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
                 if not (np.isfinite(d.qpos).all() and np.isfinite(d.qvel).all()):
                     break
             else:
-                g = -(d.xmat[TRUNK_BODY].reshape(3, 3).T @ WORLD_UP)
+                g = -(rearrange(d.xmat[TRUNK_BODY], '(i j) -> i j', i = 3, j = 3).T @ WORLD_UP)
                 Y[valid] = np.concatenate([
                     (d.xpos[TRUNK_BODY, :2] - xy0) / 0.02,
                     [d.xpos[TRUNK_BODY, 2] / 0.02, d.xpos[head, 2] / 0.03],
@@ -1159,6 +1431,14 @@ class Task:
     extra_contact_names: tuple[str, ...] = ()
     contact_bin_width: int = 5
     use_vision: bool = False
+    use_stereo_vision: bool = False
+    stereo_render_every: int = STEREO_CFG['render_every']
+    action_scale: float | tuple[float, ...] = ACTION_SCALE
+    gru_dim: int = 0
+    ppo_ent_coef: float = 0.0005
+    ppo_init_lstd: float | tuple[float, ...] | None = None
+    ppo_max_lstd: float | tuple[float, ...] = -1.25
+    ppo_ar_rho: float | tuple[float, ...] = 0.
     horizon: int = 300
     eval_horizon: int | None = None
     entry_upright_min: float = 0.
@@ -1195,20 +1475,52 @@ class Task:
             return DIM_CORE_STATE + num_skills + DIM_CMD + self.dim_goal + self.dim_task_state
         return DIM_CORE_STATE + DIM_CMD + self.dim_task_state
 
+    @property
+    def has_visual_sensor(self) -> bool:
+        return bool(self.use_vision or self.use_stereo_vision)
+
+    @property
+    def visual_sensor_type(self) -> str:
+        if self.use_stereo_vision:
+            return 'stereo_eyes'
+        return 'spider_eyes' if self.use_vision else 'none'
+
+    @property
+    def visual_sensor_dim(self) -> int:
+        if self.use_stereo_vision:
+            return STEREO_DIM
+        return SPIDER_DIM if self.use_vision else 0
+
+    @property
+    def visual_sensor_cfg(self) -> dict:
+        if self.use_stereo_vision:
+            return {**STEREO_CFG, 'render_every': int(self.stereo_render_every)}
+        return dict(SPIDER_CFG) if self.use_vision else {}
+
+    def resolved_action_scale(self) -> np.ndarray:
+        if isinstance(self.action_scale, (tuple, list, np.ndarray)):
+            arr = np.asarray(self.action_scale, dtype = np.float64)
+            assert arr.shape == (NUM_JOINTS,), f'expected {NUM_JOINTS} action scales, got {arr.shape}'
+            return arr
+        return np.full(NUM_JOINTS, float(self.action_scale), dtype = np.float64)
+
     def skill_spec(self) -> SkillSpec:
+        meta = dict(joint_action_scale = [float(x) for x in self.action_scale]) if isinstance(self.action_scale, (tuple, list, np.ndarray)) else {}
         return SkillSpec(
             name = self.name,
             robot = 'microduck',
             dim_proprio = DIM_PROPRIO,
             dim_action = NUM_JOINTS,
             dim_cmd = DIM_CMD,
+            gru_dim = int(self.gru_dim),
             proprio_scale = MICRODUCK_PROPRIO_SCALE,
             cmd_mask = self.cmd_mask,
             contact_bodies = self.all_contact_names,
             entry_upright_min = self.entry_upright_min,
-            sensor_type = 'spider_eyes' if self.use_vision else 'none',
-            dim_sensor = SPIDER_DIM if self.use_vision else 0,
-            sensor_cfg = dict(SPIDER_CFG) if self.use_vision else {}
+            sensor_type = self.visual_sensor_type,
+            dim_sensor = self.visual_sensor_dim,
+            sensor_cfg = self.visual_sensor_cfg,
+            metadata = meta
         )
 
     def commander_spec(self, bank: SkillBank, skill_hashes: dict[str, str]) -> CommanderSpec:
@@ -1222,9 +1534,9 @@ class Task:
             dim_goal = self.dim_goal,
             macro_substeps = self.macro_substeps,
             proprio_scale = MICRODUCK_PROPRIO_SCALE,
-            sensor_type = 'spider_eyes' if self.use_vision else 'none',
-            dim_sensor = SPIDER_DIM if self.use_vision else 0,
-            sensor_cfg = dict(SPIDER_CFG) if self.use_vision else {},
+            sensor_type = self.visual_sensor_type,
+            dim_sensor = self.visual_sensor_dim,
+            sensor_cfg = self.visual_sensor_cfg,
             skill_hashes = dict(skill_hashes)
         )
 
@@ -1232,13 +1544,23 @@ class Task:
         pass
 
     def compile_model(self) -> mujoco.MjModel:
-        return compile_microduck_model(use_vision = self.use_vision, build_spec = self.build_spec)
+        return compile_microduck_model(
+            use_vision = self.use_vision,
+            use_stereo_vision = self.use_stereo_vision,
+            build_spec = self.build_spec
+        )
+
+    def apply_action(self, d: mujoco.MjData, low_act: np.ndarray, h: SimpleNamespace, action_scale: np.ndarray, *, env_idx: int = 0):
+        d.ctrl[:NUM_JOINTS] = np.clip(h.home_ctrl + action_scale * low_act, h.jnt_lo, h.jnt_hi)
 
     def reset_env(self, model, d, rng, *, env_idx: int = 0, eval_mode: bool = False) -> np.ndarray:
         raise NotImplementedError
 
     def step_sim(self, model, d, sim_step: int, rng, *, env_idx: int = 0, eval_mode: bool = False):
         pass
+
+    def update_cmd(self, model, d, cmd: np.ndarray, sim_step: int, rng, *, env_idx: int = 0, eval_mode: bool = False) -> np.ndarray:
+        return cmd
 
     def is_discontinuity(self, step_idx: int) -> bool:
         return False
@@ -1308,331 +1630,7 @@ class BallTask(Task):
     def is_hit(self, model, d) -> bool:
         return ball_hit_and_min_d(model, d, self._get_ball(model))[0] > 0.5
 
-# 1. gait skill
-
-class GaitTask(Task):
-    name = 'gait'
-    horizon = 350
-    entry_upright_min = 0.80
-    cmd_mask = (1., 1., 1., 0.)
-    imag_horizon = 20
-
-    def reset_env(self, model, d, rng, *, env_idx = 0, eval_mode = False) -> np.ndarray:
-        reset_standing(
-            model, d, rng, eval_mode = eval_mode,
-            tilt_noise = 0.12, joint_noise = 0.12, vel_noise = 0.08, ang_noise = 0.6, dz_noise = 0.008
-        )
-        if eval_mode:
-            vx_n, vy_n, wz_n = 0.85, 0., 0.
-        elif rng.random() < 0.12:
-            vx_n, vy_n, wz_n = 0., 0., 0.
-        else:
-            vx_n = float(rng.uniform(0.55, 1.)) if rng.random() > 0.25 else 0.85
-            vy_n = float(rng.uniform(-0.4, 0.4)) if rng.random() < 0.25 else 0.
-            wz_n = float(rng.uniform(-0.65, 0.65)) if rng.random() < 0.45 else 0.
-        return np.array([vx_n, vy_n, wz_n, 0.], dtype = np.float32)
-
-    def reward(self, c, s, *, actions = None, past_actions = None, **_) -> Tensor:
-        cmd_x = c.cmd[..., 0].clamp(-0.3, 1.) * GAIT_VX_SCALE
-        cmd_y = c.cmd[..., 1].clamp(-1., 1.) * GAIT_VY_SCALE
-        cmd_w = c.cmd[..., 2].clamp(-1., 1.) * GAIT_WZ_SCALE
-        moving = ((cmd_x.abs() + cmd_y.abs() + 0.14 * cmd_w.abs()) / 0.10).clamp(0., 1.)
-        still = 1. - moving
-
-        r_vel = c.stand * (
-            moving * (
-                5. * (torch.exp(-(c.vx - cmd_x).square() / 0.025) - torch.exp(-cmd_x.square() / 0.025))
-                + 2.2 * torch.tanh(c.vx / 0.4) * torch.sign(cmd_x + 1e-4)
-            )
-            + still * (2.5 * torch.exp(-c.vxy_sq / 0.008) + torch.exp(-c.ang[..., 2].square() / 0.25))
-        )
-        r_stab = (
-            0.8 * c.stand - 5. * (1. - c.upright).square() - 40. * F.relu(0.105 - c.trunk_h).square() - 3.5 * c.fall
-            - 2.5 * (c.ang[..., 2] - cmd_w).square() - 2. * (c.vy - cmd_y).square() - c.vz.square()
-            - 0.10 * c.ang.square().sum(dim = -1)
-            - 0.30 * (c.leg_q / (1.5 * c.leg_stds)).square().mean(dim = -1)
-            - 0.60 * (c.head_q / 0.30).square().mean(dim = -1)
-        )
-
-        clear, stride = alternating_stride(c.foot_z, clear_h = 0.025)
-        foot_spd_sq = rearrange(c.foot_vxy, '... (f xy) -> ... f xy', f = 2).square().sum(dim = -1)
-        r_feet = (
-            c.stand * moving * stride
-            - 4.5 * (1. - c.foot_flat).square().sum(dim = -1)
-            - 3. * clear[..., 0] * clear[..., 1]
-            - 0.8 * ((1. - clear) * foot_spd_sq).sum(dim = -1)
-        )
-        r_smooth = smooth_penalty(c.dq, actions, past_actions, w_dq = 0.025 + 0.05 * still)
-        return (r_vel + r_stab + r_feet + r_smooth) * 0.25
-
-    def terminate(self, s: Tensor, references = None) -> Tensor:
-        return fall_prob(s)
-
-    def make_eval_metrics(self, episodes: list[dict], _ = None) -> dict:
-        x_m = float(np.mean([e['x_disp'] for e in episodes]))
-        up_m = float(np.mean([e['mean_up'] for e in episodes]))
-        surv = float(np.mean([e['steps'] / self.horizon for e in episodes]))
-        return dict(
-            mean_x_m = round(x_m, 3), surv_frac = round(surv, 3),
-            mean_upright = round(up_m, 3), primary_score = round(x_m * surv * up_m, 3)
-        )
-
-# 2. stand-up skill (empowerment + XY stay-in-place anchor)
-
-class StandUpTask(Task):
-    name = 'standup'
-    dim_task_state = 2
-    contact_bodies = EIGHT_BODIES
-    horizon, eval_horizon, imag_horizon = 160, 250, 20
-    cmd_mask = (0., 0., 0., 0.)
-    warmup_steps, collect_steps, wm_updates, policy_updates, critic_updates = 480, 32, 32, 3, 6
-    ema_decay, actor_lr, init_noise, wm_jacobian_reg = 0.98, 1.2e-4, 0.12, 0.1
-    per_env_noise_scale = use_mppi = use_empowerment = True
-    EVAL_POSES = ('sitting', 'prone', 'side', 'supine')
-    render_grid = ((0, 'SITTING'), (1, 'PRONE'), (2, 'SIDE'), (3, 'SUPINE'))
-
-    def __init__(self, *, use_empowerment: bool = True):
-        self.use_empowerment = bool(use_empowerment)
-        self.stage = 0.
-        self._bank: dict[str, list[np.ndarray]] | None = None
-
-    def on_progress(self, frac: float):
-        self.stage = min(1., frac / 0.4)
-
-    def reset_env(self, model, d, rng, *, env_idx = 0, eval_mode = False) -> np.ndarray:
-        if not exists(self._bank):
-            self._bank = build_pose_bank(model, full = True)
-        if eval_mode:
-            p = self.EVAL_POSES[env_idx % 4]
-            qp = self._bank[p][(env_idx // 4) % len(self._bank[p])]
-        else:
-            u = rng.random()
-            slots = ('standing',) * 3 + ('rewind',) * 3 + ('crouch',) * 2 + ('sitting',) * 2
-            p = slots[env_idx] if env_idx < len(slots) else (
-                'prone' if u < 0.45 - 0.10 * self.stage else ('side' if u < 0.75 - 0.05 * self.stage else 'supine')
-            )
-            qp = self._bank[p][int(rng.integers(0, len(self._bank[p])))]
-        reset_pose(model, d, qp, rng, eval_mode = eval_mode)
-        return np.zeros(DIM_CMD, dtype = np.float32)
-
-    def extract_task_state(self, model, d) -> np.ndarray:
-        return extract_xy_heading(d)
-
-    def should_early_terminate(self, env_idx: int, next_state: np.ndarray, *, eval_mode = False) -> bool:
-        return (not eval_mode) and env_idx < 3 and (float(-next_state[2]) < 0.70 or float(next_state[37]) < 0.082)
-
-    def reward(self, c, s, *, actions = None, past_actions = None, **_) -> Tensor:
-        gauss = lambda x, sig: (-(x / sig).square()).exp()
-        up = c.upright.clamp(-0.9995, 0.9995)
-        tilt = torch.acos(up)
-        head_g = torch.sigmoid((c.head_z - 0.14) * 35.)
-        lift_g = F.relu(up).square() * head_g
-        stand_g = torch.sigmoid((up - 0.88) * 20.) * torch.sigmoid((c.trunk_h - 0.095) * 80.)
-        leg_mse, head_mse = c.leg_q.square().mean(dim = -1), c.head_q.square().mean(dim = -1)
-        hg = ((c.trunk_h - SIT_Z) / (STAND_Z - SIT_Z)).clamp(0., 1.)
-        dz, dh = c.trunk_h - STAND_Z, c.head_z - STAND_HEAD_Z
-
-        dense = (
-            2.5 * up - 4. * (1. - up).square() + 2.5 * (hg * hg * (3. - 2. * hg)) * head_g * gauss(tilt, 0.45)
-            + 4. * gauss(dh, 0.055) + 2. * gauss(dh, 0.025) - 18. * (dh * dh + 1e-6).sqrt()
-            + lift_g * (1.5 * gauss(dz, 0.04) + 1.5 * gauss(dz, 0.015)) - 18. * (dz * dz + 1e-6).sqrt()
-            + lift_g * (1.8 * (-leg_mse / 0.25).exp() + (-head_mse / 0.25).exp() + 2.5 * c.foot_flat.square().mean(dim = -1))
-            + 1.2 * F.relu(c.vz) * torch.sigmoid((0.105 - c.trunk_h) * 80.)
-            + 4. * gauss(dz, 0.045) * gauss(dh, 0.065) * gauss(tilt, 0.50) * (-leg_mse / 0.2025).exp()
-            + stand_g * (1.5 * (-(c.vxy_sq + c.vz.square()) / 0.15).exp() + (-c.ang[..., :2].square().sum(dim = -1)).exp())
-            - 0.04 * c.ang.square().sum(dim = -1) - 0.01 * c.dq.square().mean(dim = -1)
-        ) * 0.10
-        h_bonus = 0.6 * (c.trunk_h / STAND_Z).clamp(0., 1.) + 1.4 * (c.head_z / STAND_HEAD_Z).clamp(0., 1.)
-        fl_sq = F.relu(c.foot_z - 0.005).square().sum(dim = -1)
-        overshoot = (
-            - 20. * F.relu(c.trunk_h - 0.120).square() - 10. * F.relu(c.head_z - 0.235).square()
-            - stand_g * (0.35 * c.vz.square() + 8. * fl_sq + 1.60 * c.vxy_sq + 0.25 * c.ang[..., 2].square()) - 0.55 * c.vxy_sq
-        )
-        r_stay, _ = xy_stay_reward(
-            c.ts, 0.15 + 0.85 * stand_g,
-            sig_tight = 0.025, sig_wide = 0.20, w_tight = 1.60, w_wide = 0.70, w_pen = 0.65, pen_scale = 0.35
-        )
-        r_smooth = smooth_penalty(c.dq, actions, past_actions, w_dq = 0., w_da = 0.21, w_d2a = 0.10, w_act = 0.0005)
-        return 1.2 * h_bonus + 0.50 * dense + overshoot + r_stay + r_smooth
-
-    def is_converged(self, m: dict) -> bool:
-        return (
-            float(m.get('standup_rate', 0.)) >= 1. and float(m.get('end_upright', 0.)) >= 0.94
-            and float(m.get('end_h_cm', 0.)) >= 10.8 and float(m.get('end_head_cm', 0.)) >= 20.5
-            and float(m.get('mean_xy_drift_cm', 999.)) <= 18.
-        )
-
-    def make_eval_metrics(self, episodes: list[dict], _ = None) -> dict:
-        ok = [1. if (e['end_up'] >= 0.90 and e['end_h'] >= 0.098 and e['end_hd'] >= 0.195) else 0. for e in episodes]
-        rate = float(np.mean(ok))
-        end_h, end_hd, pk_h, end_up, xy_d, max_xy = (
-            ep_mean(episodes, k) for k in ('end_h', 'end_hd', 'peak_h', 'end_up', 'xy_drift', 'max_xy_drift')
-        )
-        per_pose = {
-            f'stand_{p}': round(float(np.mean([ok[i] for i in range(len(ok)) if i % 4 == pi])), 2)
-            for pi, p in enumerate(self.EVAL_POSES) if any(i % 4 == pi for i in range(len(ok)))
-        }
-        score = 3. * rate + 0.5 * end_up + 0.4 * min(1., end_h / 0.115) - 2. * max(0., pk_h - 0.125) - 1.8 * xy_d - 0.5 * max_xy
-        return dict(
-            standup_rate = round(rate, 3), end_h_cm = round(end_h * 100., 1), end_head_cm = round(end_hd * 100., 1),
-            peak_h_cm = round(pk_h * 100., 1), end_upright = round(end_up, 3), mean_xy_drift_cm = round(xy_d * 100., 1),
-            max_xy_drift_cm = round(max_xy * 100., 1), **per_pose, primary_score = round(score, 3)
-        )
-
-# 3. 360-degree spider-eye dodgeball skill
-
-class DodgeTask(BallTask):
-    name = 'dodge'
-    extra_contact_names = ('ball_hit', 'ball_near')
-    contact_bin_width, policy_updates = 8, 4
-    entry_upright_min = 0.80
-    cmd_mask = (0., 0., 0., 0.)
-    render_grid = ((0, 'FRONT (0°)'), (4, 'BEHIND (180°)'), (2, 'LEFT (90°)'), (5, 'RIGHT-BACK (225°)'))
-
-    def format_tile(self, env_idx: int, label: str, d, stats: dict) -> tuple[str, tuple[int, int, int]]:
-        alive = bool(stats['alive'][env_idx])
-        status = 'CLEAN' if alive else ('HIT' if stats['hits'][env_idx] else 'FELL')
-        return f'{label} [{status}]', (110, 240, 165) if alive else (255, 110, 100)
-
-    def reset_env(self, model, d, rng, *, env_idx = 0, eval_mode = False) -> np.ndarray:
-        reset_standing(model, d, rng, eval_mode = eval_mode, tilt_noise = 0.08, joint_noise = 0.08)
-        mujoco.mj_forward(model, d)
-        launch_ball(model, d, self._get_ball(model), rng, az = (2. * math.pi * env_idx / 8.) if eval_mode else None)
-        return np.zeros(DIM_CMD, dtype = np.float32)
-
-    def step_sim(self, model, d, sim_step, rng, *, env_idx = 0, eval_mode = False):
-        if sim_step > 0 and sim_step % THROW_INTERVAL == 0:
-            az = (0., math.pi, 0.5 * math.pi, 4. * math.pi / 3.)[(sim_step // THROW_INTERVAL) % 4] if eval_mode else None
-            launch_ball(model, d, self._get_ball(model), rng, az = az)
-
-    def is_discontinuity(self, step_idx: int) -> bool:
-        return step_idx > 0 and step_idx % THROW_INTERVAL == 0
-
-    def extract_extra_contacts(self, model, d) -> np.ndarray:
-        hit, min_d = ball_hit_and_min_d(model, d, self._get_ball(model))
-        return np.array([hit, 1. if min_d < 0.16 else 0.], dtype = np.float32)
-
-    def reward(self, c, s, *, actions = None, past_actions = None, **_) -> Tensor:
-        min_d = c.ts[..., 6].clamp(min = 0.)
-        hit = c.ts[..., 9].clamp(0., 1.)
-        threat, miss_d, v_perp = ball_threat(c.ts[..., 0:2], c.ts[..., 3:5], c.lin_xy, min_d)
-        stand = torch.sigmoid((c.upright - 0.84) * 18.) * torch.sigmoid((c.trunk_h - 0.095) * 65.)
-        up_ok = torch.sigmoid((c.upright - 0.92) * 22.)
-        fall = fall_prob(s, min_up = 0.45, min_h = 0.060)
-        in_danger = threat * (1. - (miss_d / 0.24).clamp(0., 1.))
-        calm = 1. - in_danger
-
-        r_bal = (
-            6. * stand + 2. * stand * up_ok + 1.2 * stand * c.foot_flat.mean(dim = -1)
-            + stand * calm * (2. * torch.exp(-c.vxy_sq / 0.006) + 1.2 * torch.exp(-c.dq.square().mean(dim = -1) / 0.35))
-            + 0.8 * stand * torch.exp(-c.ang.square().sum(dim = -1) / 0.5)
-            - 16. * (1. - c.upright).square() - 60. * F.relu(0.102 - c.trunk_h).square() - 22. * fall
-            - 2.2 * (c.head_q / 0.25).square().mean(dim = -1) - 0.12 * c.ang.square().sum(dim = -1)
-            - 3.8 * calm * c.vxy_sq - 0.6 * calm * c.ts[..., 10:12].square().sum(dim = -1)
-            - 0.35 * (0.25 + 0.75 * calm) * (c.leg_q / c.leg_stds).square().mean(dim = -1)
-        )
-        r_dodge = (
-            - 28. * hit - 6. * threat * F.relu(0.26 - min_d).square() / (0.26 ** 2)
-            + stand * up_ok * threat * (8. * (miss_d / 0.26).clamp(0., 1.) + 2.5 * ((min_d - 0.08) / 0.22).clamp(0., 1.))
-            + stand * up_ok * in_danger * 4.5 * (v_perp / 0.22).clamp(0., 1.)
-        )
-        r_smooth = smooth_penalty(
-            c.dq, actions, past_actions,
-            w_dq = 0.04 + 0.12 * calm, w_da = 1.4 + 1.2 * calm, w_d2a = 0.8, w_act = 0.03 + 0.18 * calm
-        )
-        return (r_dodge + r_bal + r_smooth) * 0.25
-
-    def terminate(self, s: Tensor, references = None) -> Tensor:
-        return torch.maximum(fall_prob(s, min_up = 0.45, min_h = 0.060), s[..., DIM_CORE_STATE + DIM_CMD + 9].clamp(0., 1.))
-
-    def is_converged(self, m: dict) -> bool:
-        return float(m.get('clean_dodge_rate', 0.)) >= 0.875 and float(m.get('mean_upright', 0.)) >= 0.95
-
-    def make_eval_metrics(self, episodes: list[dict], _ = None) -> dict:
-        clean = sum(1 for e in episodes if e['hits'] == 0 and e['steps'] >= self.horizon) / max(1, len(episodes))
-        surv, up_m = float(np.mean([e['steps'] / self.horizon for e in episodes])), float(np.mean([e['mean_up'] for e in episodes]))
-        return dict(
-            clean_dodge_rate = round(clean, 3), hit_steps = int(sum(e['hits'] for e in episodes)),
-            throws_per_ep = self.horizon // THROW_INTERVAL, surv_frac = round(surv, 3),
-            mean_upright = round(up_m, 3), primary_score = round((0.65 * clean + 0.35 * surv) * up_m, 3)
-        )
-
-# 4. steerable in-place 360-degree spin skill
-
-class SpinTask(Task):
-    name = 'spin'
-    dim_task_state = 2
-    horizon, imag_horizon = 300, 20
-    entry_upright_min = 0.80
-    cmd_mask = (1., 0., 0., 0.)
-    EVAL_CMDS = (1., -1., 0.6, -0.6)
-    render_grid = ((0, 'CCW (+1.0)'), (1, 'CW (-1.0)'), (2, 'CCW (+0.6)'), (3, 'CW (-0.6)'))
-
-    def format_tile(self, env_idx: int, label: str, d, stats: dict) -> tuple[str, tuple[int, int, int]]:
-        turns, d_cm = stats['yaw_accum'][env_idx] / (2. * math.pi), stats['xy_drift'][env_idx] * 100.
-        return f'{label} [{turns:.2f}t d={d_cm:.0f}cm]', (110, 240, 165) if stats['alive'][env_idx] else (255, 110, 100)
-
-    def reset_env(self, model, d, rng, *, env_idx = 0, eval_mode = False) -> np.ndarray:
-        reset_standing(model, d, rng, eval_mode = eval_mode)
-        wz = self.EVAL_CMDS[env_idx % len(self.EVAL_CMDS)] if eval_mode else (
-            0. if rng.random() < 0.20 else float(rng.choice([-1., 1.]) * rng.uniform(0.45, 1.))
-        )
-        return np.array([wz, 0., 0., 0.], dtype = np.float32)
-
-    def extract_task_state(self, model, d) -> np.ndarray:
-        return extract_xy_heading(d)
-
-    def reward(self, c, s, *, actions = None, past_actions = None, **_) -> Tensor:
-        target_wz = c.cmd[..., 0].clamp(-1., 1.) * SPIN_WZ_SCALE
-        spinning = (target_wz.abs() / 0.35).clamp(0., 1.)
-        still = 1. - spinning
-        wz = c.ang[..., 2]
-
-        # tight XY pivot anchor around initial spot (0, 0)
-        r_stay, xy_sq = xy_stay_reward(
-            c.ts, c.stand,
-            sig_tight = 0.0025, sig_wide = 0.02, w_tight = 3.5, w_wide = 1.5, w_pen = 3.5, pen_scale = 0.06
-        )
-        on_spot = torch.exp(-xy_sq / 0.015)
-
-        r_yaw = c.stand * (
-            spinning * (0.35 + 0.65 * on_spot) * (
-                5.5 * torch.exp(-(wz - target_wz).square() / 0.65)
-                + 2.5 * torch.tanh(wz * target_wz.sign() / 1.5)
-            )
-            + still * (4. * torch.exp(-wz.square() / 0.08) + 2. * torch.exp(-c.vxy_sq / 0.008))
-        )
-        r_place = (
-            c.stand - 6. * (1. - c.upright).square() - 45. * F.relu(0.105 - c.trunk_h).square() - 4. * c.fall
-            - 6. * c.vxy_sq - 1.5 * c.vz.square() - 0.15 * c.ang[..., :2].square().sum(dim = -1)
-            - 0.25 * (c.leg_q / (1.5 * c.leg_stds)).square().mean(dim = -1)
-            - 0.50 * (c.head_q / 0.35).square().mean(dim = -1)
-        )
-        clear, stride = alternating_stride(c.foot_z, clear_h = 0.020, w_sustained = 3.5, w_min = 2.5, w_sym = 2.)
-        r_step = c.stand * spinning * stride - 4. * (1. - c.foot_flat).square().sum(dim = -1) - 3. * clear[..., 0] * clear[..., 1]
-        r_smooth = smooth_penalty(c.dq, actions, past_actions, w_dq = 0.025 + 0.05 * still, w_da = 3., w_d2a = 1.5)
-        return (r_yaw + r_stay + r_place + r_step + r_smooth) * 0.25
-
-    def terminate(self, s: Tensor, references = None) -> Tensor:
-        return fall_prob(s)
-
-    def is_converged(self, m: dict) -> bool:
-        return (
-            float(m.get('mean_turns', 0.)) >= 1.50 and float(m.get('surv_frac', 0.)) >= 1.
-            and float(m.get('mean_upright', 0.)) >= 0.97 and float(m.get('max_xy_drift_cm', 999.)) <= 8.
-        )
-
-    def make_eval_metrics(self, episodes: list[dict], _ = None) -> dict:
-        turns = float(np.mean([e['yaw_turns'] for e in episodes]))
-        surv, up_m = float(np.mean([e['steps'] / self.horizon for e in episodes])), float(np.mean([e['mean_up'] for e in episodes]))
-        xy_d, max_xy = float(np.mean([e['xy_drift'] for e in episodes])), float(np.mean([e['max_xy_drift'] for e in episodes]))
-        return dict(
-            mean_turns = round(turns, 2), mean_xy_drift_cm = round(xy_d * 100., 1), max_xy_drift_cm = round(max_xy * 100., 1),
-            surv_frac = round(surv, 3), mean_upright = round(up_m, 3),
-            primary_score = round(turns * surv * up_m * math.exp(-3. * max_xy) - 1.5 * xy_d, 3)
-        )
-
-# 5. higher-level gauntlet commander (walk + 360-deg dodgeball + fall recovery)
+# higher-level gauntlet commander (walk + 360-deg dodgeball + fall recovery)
 
 class GauntletTask(BallTask):
     name = 'gauntlet'
@@ -1720,22 +1718,31 @@ class GauntletTask(BallTask):
             + (c.head_z / 0.230).clamp(0., 1.) + 2. * stand - 2.5 * (1. - c.upright).square()
             - 160. * F.relu(c.trunk_h - 0.120).square()
         )
-        cmd_x, cmd_w = goal[..., 0].clamp(-0.3, 1.) * GAIT_VX_SCALE, goal[..., 2].clamp(-1., 1.) * GAIT_WZ_SCALE
+        ang_xy = c.ang[..., :2]
+        ang_xy_sq = einsum(ang_xy, ang_xy, '... d, ... d -> ...')
+        cmd_x = goal[..., 0].clamp(-0.3, 1.) * GAIT_VX_SCALE
+        cmd_w = goal[..., 2].clamp(-1., 1.) * GAIT_WZ_SCALE
         r_walk = stand * safe * (
             6.5 * (torch.exp(-(c.vx - cmd_x).square() / 0.025) - torch.exp(-cmd_x.square() / 0.025))
-            + 2.8 * torch.tanh(c.vx / 0.35) - 1.4 * (c.ang[..., 2] - cmd_w).square()
-            - 0.8 * c.vy.square() - 0.4 * c.vz.square() - 0.15 * c.ang[..., :2].square().sum(dim = -1)
+            + 2.8 * torch.tanh(c.vx / 0.35)
+            - 1.4 * (c.ang[..., 2] - cmd_w).square()
+            - 0.8 * c.vy.square()
+            - 0.4 * c.vz.square()
+            - 0.15 * ang_xy_sq
         )
         r_dodge = (
-            - 110. * ts[..., 9] - 14. * threat * F.relu(0.26 - ts[..., 6]).square() / (0.26 ** 2)
+            -110. * ts[..., 9]
+            - 14. * threat * F.relu(0.26 - ts[..., 6]).square() / (0.26 ** 2)
             + stand * threat * (
-                16. * (miss_d / 0.26).clamp(0., 1.) + 4. * ((ts[..., 6] - 0.08) / 0.22).clamp(0., 1.) + 5. * (v_perp / 0.22).clamp(0., 1.)
+                16. * (miss_d / 0.26).clamp(0., 1.)
+                + 4. * ((ts[..., 6] - 0.08) / 0.22).clamp(0., 1.)
+                + 5. * (v_perp / 0.22).clamp(0., 1.)
             )
         )
         r_smooth = 0.
         if exists(actions) and exists(past_actions) and past_actions.shape[1] >= 1:
             seq = cat((past_actions[:, -1:], actions), dim = 1)[:, :, num_skills : num_skills + DIM_CMD]
-            r_smooth = -0.15 * (seq[:, 1:] - seq[:, :-1]).square().mean(dim = -1)
+            r_smooth = -0.15 * reduce((seq[:, 1:] - seq[:, :-1]).square(), '... d -> ...', 'mean')
         return (r_up + r_walk + r_dodge + r_smooth) * 0.25
 
     def make_eval_metrics(self, episodes: list[dict], skill_names: list[str] | None = None) -> dict:
@@ -1756,7 +1763,12 @@ class GauntletTask(BallTask):
             primary_score = round(score, 3)
         )
 
-TASKS: dict[str, type[Task]] = dict(gait = GaitTask, standup = StandUpTask, dodge = DodgeTask, spin = SpinTask)
+# skills auto-discovered from microduck_skills/
+
+sys.modules.setdefault('train_microduck_skill', sys.modules[__name__])
+from microduck_skills import TaskRegistry
+
+TASKS: dict[str, type[Task]] = TaskRegistry()
 COMMANDERS: dict[str, type[Task]] = dict(gauntlet = GauntletTask)
 
 def resolve_task(spec: str, registry: dict[str, type[Task]], **kwargs) -> Task:
@@ -1797,6 +1809,7 @@ class MicroDuckEnvs:
         self.num_envs = int(num_envs)
         self.eval_mode = bool(eval_mode)
         self.h = resolve_handles(model)
+        self.action_scale = task.resolved_action_scale()
 
         self.num_skills = bank.num_skills if exists(bank) else 0
         self.dim_state = task.dim_state(self.num_skills)
@@ -1816,13 +1829,16 @@ class MicroDuckEnvs:
         self.contacts = np.zeros((self.num_envs, self.num_contacts), dtype = np.float32)
         self._vbuf = np.zeros(6, dtype = np.float64)
 
-        self.sensors = np.zeros((self.num_envs, SPIDER_DIM), dtype = np.float32) if task.use_vision else None
+        self.sensors = np.zeros((self.num_envs, task.visual_sensor_dim), dtype = np.float32) if task.has_visual_sensor else None
         if exists(cam_rig):
             self.cam_rig = cam_rig
+        elif task.use_stereo_vision:
+            self.cam_rig = StereoEyesRig(model, self.num_envs, render_every = task.stereo_render_every)
         elif task.use_vision:
             self.cam_rig = SpiderEyesRig(model, self.num_envs, {'ball_geom': BALL_RGBA})
         else:
             self.cam_rig = None
+        self._cam_tick = 0
 
         self.reset_all()
 
@@ -1896,7 +1912,7 @@ class MicroDuckEnvs:
         for sub in range(n_sub):
             if exists(self.bank):
                 prop = np.stack([extract_core_state(self.model, d, self.h, self._vbuf)[:DIM_PROPRIO] for d in self.datas], 0)
-                sens = {'spider_eyes': self.sensors} if exists(self.sensors) else None
+                sens = {self.task.visual_sensor_type: self.sensors} if exists(self.sensors) else None
                 low_act = self.bank.step_decision(
                     as_tensor(prop, device = self.bank.device),
                     decision,
@@ -1908,7 +1924,7 @@ class MicroDuckEnvs:
 
             for i, d in enumerate(self.datas):
                 self.task.step_sim(self.model, d, int(self.sim_steps[i]), self.rngs[i], env_idx = i, eval_mode = self.eval_mode)
-                d.ctrl[:NUM_JOINTS] = np.clip(self.h.home_ctrl + ACTION_SCALE * low_act[i], self.h.jnt_lo, self.h.jnt_hi)
+                self.task.apply_action(d, low_act[i], self.h, self.action_scale, env_idx = i)
                 for _ in range(N_SUBSTEPS):
                     mujoco.mj_step(self.model, d, nstep = 1)
                     if not exists(self.bank):
@@ -1916,11 +1932,19 @@ class MicroDuckEnvs:
                     if self.task.is_hit(self.model, d):
                         hit_any[i] = 1.
                 self.sim_steps[i] += 1
+                if not exists(self.bank):
+                    self.cmds[i] = np.asarray(
+                        self.task.update_cmd(self.model, d, self.cmds[i], int(self.sim_steps[i]), self.rngs[i], env_idx = i, eval_mode = self.eval_mode),
+                        dtype = np.float32
+                    )[:self.cmds.shape[1]]
                 if not (np.isfinite(d.qpos).all() and np.isfinite(d.qvel).all()):
                     nonfinite[i] = True
 
             if exists(self.cam_rig):
-                self.sensors[:] = self.cam_rig.render(self.datas)
+                self._cam_tick += 1
+                re = getattr(self.cam_rig, 'render_every', 1)
+                if re <= 1 or (self._cam_tick % re == 0):
+                    self.sensors[:] = self.cam_rig.render(self.datas)
             if exists(on_substep):
                 on_substep(sub, decision, hit_any)
 
@@ -1947,6 +1971,7 @@ class MicroDuckEnvs:
                 self.bank.reset(as_tensor(done, dtype = torch.bool, device = self.bank.device))
             self.states[:] = self._pack_all()
             if exists(self.cam_rig):
+                self._cam_tick += 1
                 self.sensors[:] = self.cam_rig.render(self.datas)
         else:
             self.states[:] = next_states
@@ -1977,8 +2002,10 @@ class DeployRunner:
         self.noise = float(noise)
         self.ar_rho = float(ar_rho)
         self.is_cmd = isinstance(policy, SkillCommander)
+        self.is_rec = bool(getattr(policy, 'is_recurrent', False))
         self.obs_cache = None
         self.action_cache = policy.action_history.init_cache(batch_size, device = device)
+        self.h = policy.init_hidden(batch_size, device = device) if self.is_rec else None
         self.ar_noise = torch.zeros((batch_size, policy.dim_action), device = device)
         self.env_scale = (
             torch.linspace(0.20, 1., batch_size, device = device).unsqueeze(-1)
@@ -1990,6 +2017,8 @@ class DeployRunner:
             done = torch.ones(self.batch_size, dtype = torch.bool, device = self.device)
         self.obs_cache = self.policy.obs_history.reset(self.obs_cache, done)
         self.action_cache = self.policy.action_history.reset(self.action_cache, done)
+        if exists(self.h):
+            self.h[:, done] = 0.
         self.ar_noise[done] = 0.
 
     @torch.no_grad()
@@ -2005,7 +2034,10 @@ class DeployRunner:
             act = self.ar_noise * (0.9 if self.is_cmd else (0.38 * self.env_scale))
         else:
             feat = cat((rearrange(obs_w, 'b w d -> b (w d)'), rearrange(past_act, 'b w d -> b (w d)')), dim = -1)
-            act = self.policy(feat)
+            if self.is_rec:
+                act, self.h = self.policy.step_hidden(feat, self.h)
+            else:
+                act = self.policy(feat)
             if self.noise > 0.:
                 act = act + self.ar_noise * (self.noise * self.env_scale)
 
@@ -2039,21 +2071,21 @@ def wm_mppi(
         smooth[:, :, t] = 0.80 * smooth[:, :, t - 1] + 0.60 * eps[:, :, t]
     smooth[:, 0] = 0.
 
-    cand = (base_action[:, None, None, :] + smooth).clamp(-1., 1.)
-    s = states[:, None, :].expand(N, num_samples, -1).reshape(N * num_samples, -1)
+    cand = (rearrange(base_action, 'b a -> b 1 1 a') + smooth).clamp(-1., 1.)
+    s = repeat(states, 'b d -> (b s) d', s = num_samples)
     total_ret = torch.zeros(N * num_samples, device = dev)
     disc = 1.
 
     with temp_eval(world_model), temp_eval(reward_fn), temp_eval(critic):
         for t in range(horizon):
-            s = world_model(s, cand[:, :, t, :].reshape(N * num_samples, A)).state
-            total_ret = total_ret + disc * reward_fn(s[:, None, :]).squeeze(-1)
+            s = world_model(s, rearrange(cand[:, :, t], 'b s a -> (b s) a')).state
+            total_ret = total_ret + disc * reward_fn(rearrange(s, 'bs d -> bs 1 d')).squeeze(-1)
             disc *= 0.99
         total_ret = total_ret + disc * critic(s).squeeze(-1)
 
-    ret = total_ret.view(N, num_samples)
-    weights = torch.softmax((ret - ret.max(dim = -1, keepdim = True).values) / 0.45, dim = -1)
-    return (weights[:, :, None] * cand[:, :, 0, :]).sum(dim = 1).clamp(-1., 1.)
+    ret = rearrange(total_ret, '(b s) -> b s', b = N)
+    weights = torch.softmax((ret - reduce(ret, 'b s -> b 1', 'max')) / 0.45, dim = -1)
+    return einsum(weights, cand[:, :, 0], 'b s, b s a -> b a').clamp(-1., 1.)
 
 def _render_tile(ren, mcam, d, text: str, color: tuple[int, int, int], sensor_hwc = None) -> np.ndarray:
     mcam.lookat[0] = float(d.xpos[TRUNK_BODY, 0])
@@ -2065,9 +2097,15 @@ def _render_tile(ren, mcam, d, text: str, color: tuple[int, int, int], sensor_hw
     draw.text((6, 4), text, fill = color)
 
     if exists(sensor_hwc):
-        strip = Image.fromarray(np.clip(sensor_hwc * 255. + 0.5, 0, 255).astype(np.uint8)).resize((240, 28), Image.NEAREST)
-        pil.paste(strip, (40, pil.height - 32))
-        draw.rectangle([39, pil.height - 33, 280, pil.height - 4], outline = (80, 220, 230))
+        sh, sw = sensor_hwc.shape[:2]
+        if sw == STEREO_W and sh == STEREO_H:
+            strip = Image.fromarray(np.clip(sensor_hwc * 255. + 0.5, 0, 255).astype(np.uint8)).resize((128, 48), Image.NEAREST)
+            pil.paste(strip, (8, pil.height - 52))
+            draw.rectangle([7, pil.height - 53, 136, pil.height - 4], outline = (80, 220, 230))
+        else:
+            strip = Image.fromarray(np.clip(sensor_hwc * 255. + 0.5, 0, 255).astype(np.uint8)).resize((240, 28), Image.NEAREST)
+            pil.paste(strip, (40, pil.height - 32))
+            draw.rectangle([39, pil.height - 33, 280, pil.height - 4], outline = (80, 220, 230))
     return np.asarray(pil)
 
 def _save_video(frames: list[np.ndarray], path: Path):
@@ -2315,7 +2353,7 @@ def _make_replay_buffer(envs: MicroDuckEnvs, dim_action: int, *, is_cmd: bool, u
     if not is_cmd:
         fields['contacts'] = ('float', envs.num_contacts)
     if use_vision:
-        fields['sensor'] = ('uint8', SPIDER_DIM)
+        fields['sensor'] = ('uint8', envs.task.visual_sensor_dim)
     return StreamReplayBuffer(num_streams = envs.num_envs, capacity = capacity, fields = fields)
 
 def train_wm_bptt(
@@ -2520,6 +2558,15 @@ def train_wm_bptt(
         if (it % eval_every == 0 or it == iters) and eval_and_save(ema_policy.ema_model, it, total_steps, dict(wm = round(wm_loss, 4))):
             break
 
+def _as_joint_vec(val: float | tuple[float, ...] | list[float], dim: int, device: torch.device) -> Tensor:
+    if isinstance(val, (tuple, list)):
+        return as_tensor(val, dtype = torch.float32, device = device)
+    return torch.full((dim,), float(val), device = device)
+
+def _ar_normal(mu: Tensor, std: Tensor, eps0: Tensor, reset: Tensor, rho: Tensor, innov: Tensor) -> Normal:
+    cond_std = torch.where(reset[..., None], std, std * innov)
+    return Normal(mu + rho * eps0, cond_std)
+
 def train_ppo_cotrain(
     policy: SkillActor | SkillCommander,
     task: Task,
@@ -2540,6 +2587,7 @@ def train_ppo_cotrain(
     bptt_updates: int = 2,
     warmstart: bool = False,
     same_resume: bool = False,
+    same_sensor_warmstart: bool = False,
     iters: int = 120,
     rollout_steps: int = 96,
     eval_every: int = 30,
@@ -2547,22 +2595,33 @@ def train_ppo_cotrain(
     device: torch.device
 ):
     is_cmd = isinstance(policy, SkillCommander)
+    is_rec = bool(getattr(policy, 'is_recurrent', False))
     k = policy.num_skills if (is_cmd and policy.spec.routing == 'discrete') else 0
     n_extra = (policy.dim_feedback + policy.dim_goal) if is_cmd else DIM_CMD
     dim_cont = policy.dim_action - k
 
-    init_lstd = -1.10 if is_cmd else (-2.65 if same_resume else (-1.95 if warmstart else -1.55))
-    log_std = Parameter(torch.full((dim_cont,), init_lstd, device = device))
+    vis_warm = warmstart and (not is_cmd) and (not same_resume) and (not same_sensor_warmstart) and task.has_visual_sensor
+    default_lstd = -1.10 if is_cmd else (-2.65 if same_resume else (-2.30 if vis_warm else (-1.95 if warmstart else -1.55)))
+
+    init_lstd_t = _as_joint_vec(default(task.ppo_init_lstd, default_lstd), dim_cont, device)
+    max_lstd_t = _as_joint_vec(task.ppo_max_lstd, dim_cont, device)
+    ar_rho_t = _as_joint_vec(task.ppo_ar_rho, dim_cont, device)
+    has_ar = (k == 0) and bool((ar_rho_t > 0.).any())
+    ar_innov_t = (1. - ar_rho_t.square()).clamp(min = 1e-6).sqrt()
+
+    ent_coef = float(task.ppo_ent_coef)
+    log_std = Parameter(init_lstd_t.clone())
     params = [p for p in policy.parameters() if p.requires_grad]
 
-    extra_a = [dict(params = [log_std], lr = 2.5e-4 if is_cmd else (1e-4 if same_resume else 2e-4))]
+    extra_a = [dict(params = [log_std], lr = 2.5e-4 if is_cmd else (1e-4 if (same_resume or vis_warm) else 2e-4))]
     if exists(contact_head):
         extra_a.append(dict(params = list(contact_head.actor_parameters()), lr = 3.5e-4))
     actor_groups = _split_actor_groups(
         policy, warmstart = warmstart and not is_cmd,
-        trunk_lr = 5e-5 if same_resume else 1.8e-4, port_lr = 3.5e-4, default_lr = 3e-4, extra = extra_a
+        trunk_lr = 5e-5 if same_resume else (6e-5 if vis_warm else 1.8e-4),
+        port_lr = 8e-5 if same_resume else (4e-4 if vis_warm else 3.5e-4), default_lr = 3e-4, extra = extra_a
     )
-    critic_groups = [dict(params = list(critic.parameters()), lr = 1.5e-3 if same_resume else 5e-4)]
+    critic_groups = [dict(params = list(critic.parameters()), lr = 1.5e-3 if (same_resume or vis_warm) else 5e-4)]
     if exists(contact_head):
         critic_groups.append(dict(params = list(contact_head.critic_parameters()), lr = 4e-4))
 
@@ -2583,19 +2642,22 @@ def train_ppo_cotrain(
 
     obs_cache = None
     act_cache = policy.action_history.init_cache(envs.num_envs, device = device)
-    clip_eps = 0.15 if same_resume else 0.20
-    critic_warmup = 12 if same_resume else (3 if (warmstart and not is_cmd) else 0)
+    clip_eps = 0.15 if (same_resume or vis_warm) else 0.20
+    critic_warmup = 12 if same_resume else (10 if vis_warm else (3 if (warmstart and not is_cmd) else 0))
     stop_bptt_it = int(round(iters * cotrain_stop_frac)) if cotrain else 0
     seed_h = max(policy.obs_window, policy.action_window + 1)
     mix = [(0.70, dict(max_age = 30_000)), (0.30, dict())]
 
     N, T = envs.num_envs, rollout_steps
     dim_feat = policy.obs_window * policy.dim_obs_step + policy.dim_act_flat
+    h_cur = policy.init_hidden(N, device = device) if is_rec else None
+    eps_cur = torch.zeros((N, dim_cont), device = device) if has_ar else None
+    prev_dones = torch.ones(N, dtype = torch.bool)
     total_steps, t0 = 0, time.perf_counter()
 
     for it in range(1, iters + 1):
         use_bptt = cotrain and it <= stop_bptt_it
-        feats_buf = torch.empty((T, N, dim_feat))
+        feats_buf = torch.empty((T, N, dim_feat), device = device)
         states_buf = torch.empty((T, N, envs.dim_state))
         acts_buf = torch.empty((T, N, policy.dim_action))
         skills_buf = torch.empty((T, N), dtype = torch.long)
@@ -2606,9 +2668,12 @@ def train_ppo_cotrain(
         dones_buf = torch.empty((T, N))
         terms_buf = torch.empty((T, N))
         conts_buf = torch.empty((T, N, envs.num_contacts))
+        reset_before_buf = torch.zeros((T, N), dtype = torch.bool)
+        eps0_buf = torch.zeros((T, N, dim_cont)) if has_ar else None
+        h0_roll = h_cur.detach().clone() if exists(h_cur) else None
 
         with temp_eval(policy), temp_eval(critic), torch.no_grad():
-            std = log_std.clamp(-2.8, -0.4).exp() if is_cmd else log_std.clamp(-3.4, -1.25).exp()
+            std = log_std.clamp(-2.8, -0.4).exp() if is_cmd else log_std.clamp(min = -3.4).minimum(max_lstd_t).exp()
             for t in range(T):
                 if exists(buf):
                     for i in range(N):
@@ -2625,20 +2690,35 @@ def train_ppo_cotrain(
                 past_a = policy.action_history.read(act_cache)
                 feat = cat((rearrange(obs_w, 'b w d -> b (w d)'), rearrange(past_a, 'b w d -> b (w d)')), dim = -1)
 
-                mu = policy(feat)
+                reset_before_buf[t] = prev_dones
+                if is_rec:
+                    if prev_dones.any():
+                        h_cur[:, prev_dones.to(device)] = 0.
+                    mu, h_cur = policy.step_hidden(feat, h_cur)
+                else:
+                    mu = policy(feat)
                 if k > 0:
                     sk_dist = Categorical(logits = mu[..., :k])
                     sk_t = sk_dist.sample()
                     c_dist = Normal(mu[..., k:], std)
                     c_t = c_dist.sample().clamp(-1., 1.)
-                    lp = sk_dist.log_prob(sk_t) + c_dist.log_prob(c_t).sum(dim = -1)
+                    lp = sk_dist.log_prob(sk_t) + reduce(c_dist.log_prob(c_t), 'b d -> b', 'sum')
                     lb = policy.spec.logit_bound
                     a_t = cat((F.one_hot(sk_t, k).float() * (2. * lb) - lb, c_t), dim = -1)
                 else:
-                    dist = Normal(mu, std)
-                    a_t = dist.sample().clamp(-1., 1.)
+                    if has_ar:
+                        pd_dev = prev_dones.to(device)
+                        if prev_dones.any():
+                            eps_cur[pd_dev] = 0.
+                        eps0_buf[t] = eps_cur.cpu()
+                        dist = _ar_normal(mu, std, eps_cur, pd_dev, ar_rho_t, ar_innov_t)
+                        a_t = dist.sample().clamp(-1., 1.)
+                        eps_cur = a_t - mu
+                    else:
+                        dist = Normal(mu, std)
+                        a_t = dist.sample().clamp(-1., 1.)
                     sk_t = torch.zeros(N, dtype = torch.long, device = device)
-                    lp = dist.log_prob(a_t).sum(dim = -1)
+                    lp = reduce(dist.log_prob(a_t), 'b d -> b', 'sum')
 
                 v_t = critic(s_t).squeeze(-1)
                 a_np = a_t.cpu().numpy()
@@ -2655,7 +2735,8 @@ def train_ppo_cotrain(
                         skip_fn = lambda i: task.is_discontinuity(int(envs.steps[i]) - 1)
                     )
 
-                feats_buf[t], states_buf[t], acts_buf[t], skills_buf[t] = feat.cpu(), s_t.cpu(), a_t.cpu(), sk_t.cpu()
+                feats_buf[t] = feat
+                states_buf[t], acts_buf[t], skills_buf[t] = s_t.cpu(), a_t.cpu(), sk_t.cpu()
                 logp_buf[t], vals_buf[t], rews_buf[t] = lp.cpu(), v_t.cpu(), r_t.cpu()
                 next_vals_buf[t] = nv_t.cpu() if exists(nv_t) else 0.
                 terms_buf[t] = as_tensor(terms, dtype = torch.float32)
@@ -2663,13 +2744,18 @@ def train_ppo_cotrain(
                 conts_buf[t] = as_tensor(nc, dtype = torch.float32)
 
                 act_cache = policy.action_history.push(a_t, act_cache)
+                prev_dones = as_tensor(dones, dtype = torch.bool)
                 if dones.any():
                     dm = as_tensor(dones, device = device)
                     obs_cache = policy.obs_history.reset(obs_cache, dm)
                     act_cache = policy.action_history.reset(act_cache, dm)
+                    if exists(h_cur):
+                        h_cur[:, dm] = 0.
+                    if exists(eps_cur):
+                        eps_cur[dm] = 0.
 
             last_v = critic(as_tensor(envs.states, device = device)).squeeze(-1).cpu()
-            critic.state_normalizer.update(states_buf.reshape(-1, envs.dim_state).to(device))
+            critic.state_normalizer.update(rearrange(states_buf, 't b d -> (t b) d').to(device))
 
         total_steps += T * N
         task.on_progress(it / max(1, iters))
@@ -2687,15 +2773,15 @@ def train_ppo_cotrain(
                 sm_win = torch.zeros((T, N, h_c), dtype = torch.bool)
                 for t in range(T):
                     k_max = min(h_c, T - t)
-                    c_win[t, :, :k_max] = c_src[t : t + k_max].transpose(0, 1)
-                    d_slice = dones_buf[t : t + k_max].transpose(0, 1) > 0.5
+                    c_win[t, :, :k_max] = rearrange(c_src[t : t + k_max], 'k b c -> b k c')
+                    d_slice = rearrange(dones_buf[t : t + k_max], 'k b -> b k') > 0.5
                     prior_done = torch.zeros_like(d_slice)
                     if k_max > 1:
                         prior_done[:, 1:] = d_slice[:, :-1].cummax(dim = 1).values
                     sm_win[t, :, :k_max] = ~prior_done
                 c_tgts, c_msk = contact_head.targets(
-                    c_win.reshape(T * N, h_c, c_src.shape[-1]),
-                    step_mask = sm_win.reshape(T * N, h_c),
+                    rearrange(c_win, 't b k c -> (t b) k c'),
+                    step_mask = rearrange(sm_win, 't b k -> (t b) k')
                 )
             else:
                 tg_list, mk_list = [], []
@@ -2706,21 +2792,23 @@ def train_ppo_cotrain(
                             mk[t] = 0 if contact_head.first_contact else False
                     tg_list.append(tg)
                     mk_list.append(mk)
-                c_tgts = torch.stack(tg_list, dim = 1).reshape(T * N, *tg_list[0].shape[1:])
-                c_msk = torch.stack(mk_list, dim = 1).reshape(T * N, *mk_list[0].shape[1:])
+                c_tgts = rearrange(torch.stack(tg_list, dim = 1), 't b ... -> (t b) ...')
+                c_msk = rearrange(torch.stack(mk_list, dim = 1), 't b ... -> (t b) ...')
 
         if use_bptt and exists(buf) and len(buf) >= 512:
             n_wm = 50 if it == 1 else 12
             wm_trainer.fit(buf, n_wm, batch_size = 160, horizon = 6 if is_cmd else 8, fields = wm_fields, sample_kwargs = dict(mixture = mix))
             _fit_cam(cam, cam_opt, buf, n_wm // 2, 160, mix, device)
 
-        f_flat = feats_buf.reshape(-1, dim_feat)
-        s_flat = states_buf.reshape(-1, envs.dim_state)
-        a_flat = acts_buf.reshape(-1, policy.dim_action)
-        sk_flat = skills_buf.reshape(-1)
-        lp_flat = logp_buf.reshape(-1)
-        ret_flat = rets.reshape(-1)
-        adv_flat = (adv.reshape(-1) - adv.mean()) / (adv.std() + 1e-6)
+        f_flat = rearrange(feats_buf, 't b d -> (t b) d')
+        s_flat = rearrange(states_buf, 't b d -> (t b) d')
+        a_flat = rearrange(acts_buf, 't b a -> (t b) a')
+        sk_flat = rearrange(skills_buf, 't b -> (t b)')
+        lp_flat = rearrange(logp_buf, 't b -> (t b)')
+        ret_flat = rearrange(rets, 't b -> (t b)')
+        adv_flat = rearrange((adv - adv.mean()) / (adv.std() + 1e-6), 't b -> (t b)')
+        eps0_flat = rearrange(eps0_buf, 't b a -> (t b) a') if has_ar else None
+        rb_flat = rearrange(reset_before_buf, 't b -> (t b)') if has_ar else None
 
         before_ppo = [p.detach().clone() for p in params] if use_bptt else None
         policy.train()
@@ -2731,49 +2819,102 @@ def train_ppo_cotrain(
         update_actor = it > critic_warmup
         frac = it / max(1, iters)
         sk_ent_coef = 0.06 * (1. - frac) + 0.01 * frac
+        cur_ent_coef = ent_coef * (1. - 0.65 * frac)
 
-        for _ in range(4):
-            perm = torch.randperm(T * N)
-            for start in range(0, T * N, 256):
-                idx = perm[start : start + 256]
-                mb_f, mb_s, mb_a = f_flat[idx].to(device), s_flat[idx].to(device), a_flat[idx].to(device)
-                mb_sk, mb_lp0, mb_adv, mb_ret = sk_flat[idx].to(device), lp_flat[idx].to(device), adv_flat[idx].to(device), ret_flat[idx].to(device)
+        def step_critic(mb_s: Tensor, mb_ret: Tensor, mb_ct: Tensor | None = None, mb_cm: Tensor | None = None):
+            v_loss = F.mse_loss(critic(mb_s).squeeze(-1), mb_ret)
+            if exists(contact_head) and exists(mb_cm) and mb_cm.any():
+                v_loss = v_loss + contact_aux_weight * contact_head(critic.latent(mb_s), targets = mb_ct, mask = mb_cm, critic = True)
 
-                v_loss = F.mse_loss(critic(mb_s).squeeze(-1), mb_ret)
-                mb_ct = mb_cm = None
-                if exists(contact_head):
-                    mb_ct, mb_cm = c_tgts[idx].to(device), c_msk[idx].to(device)
-                    if mb_cm.any():
-                        v_loss = v_loss + contact_aux_weight * contact_head(critic.latent(mb_s), targets = mb_ct, mask = mb_cm, critic = True)
+            critic_opt.zero_grad(set_to_none = True)
+            v_loss.backward()
+            clip_grad_norm_(critic.parameters(), 1.)
+            critic_opt.step()
 
-                critic_opt.zero_grad(set_to_none = True)
-                v_loss.backward()
-                clip_grad_norm_(critic.parameters(), 1.)
-                critic_opt.step()
-                if exists(supermimic):
-                    supermimic.update_ema()
+            if exists(supermimic):
+                supermimic.update_ema()
 
-                if update_actor:
-                    mu = policy(mb_f)
-                    if k > 0:
-                        sk_dist = Categorical(logits = mu[..., :k])
-                        c_dist = Normal(mu[..., k:], log_std.clamp(-2.8, -0.4).exp())
-                        lp_now = sk_dist.log_prob(mb_sk) + c_dist.log_prob(mb_a[..., k:]).sum(dim = -1)
-                        ent = sk_ent_coef * sk_dist.entropy().mean() + 0.002 * c_dist.entropy().sum(dim = -1).mean()
-                    else:
-                        dist = Normal(mu, log_std.clamp(-3.4, -1.25).exp())
-                        lp_now = dist.log_prob(mb_a).sum(dim = -1)
-                        ent = 0.0005 * dist.entropy().sum(dim = -1).mean()
+        def step_actor(
+            mu: Tensor,
+            mb_a: Tensor,
+            mb_lp0: Tensor,
+            mb_adv: Tensor,
+            *,
+            mb_sk: Tensor | None = None,
+            mb_f: Tensor | None = None,
+            mb_ct: Tensor | None = None,
+            mb_cm: Tensor | None = None,
+            mb_eps0: Tensor | None = None,
+            mb_rb: Tensor | None = None
+        ):
+            if k > 0:
+                sk_dist = Categorical(logits = mu[..., :k])
+                c_dist = Normal(mu[..., k:], log_std.clamp(-2.8, -0.4).exp())
+                lp_now = sk_dist.log_prob(mb_sk) + reduce(c_dist.log_prob(mb_a[..., k:]), '... d -> ...', 'sum')
+                ent = sk_ent_coef * sk_dist.entropy().mean() + 0.002 * reduce(c_dist.entropy(), '... d -> ...', 'sum').mean()
+            else:
+                std_now = log_std.clamp(min = -3.4).minimum(max_lstd_t).exp()
+                dist = _ar_normal(mu, std_now, mb_eps0, mb_rb, ar_rho_t, ar_innov_t) if exists(mb_eps0) else Normal(mu, std_now)
+                lp_now = reduce(dist.log_prob(mb_a), '... d -> ...', 'sum')
+                ent = cur_ent_coef * reduce(dist.entropy(), '... d -> ...', 'sum').mean()
 
-                    ratio = (lp_now - mb_lp0).clamp(-10., 10.).exp()
-                    p_loss = -torch.minimum(ratio * mb_adv, ratio.clamp(1. - clip_eps, 1. + clip_eps) * mb_adv).mean() - ent
-                    if exists(contact_head) and mb_cm.any():
-                        p_loss = p_loss + contact_aux_weight * contact_head(policy.latent(mb_f), mb_a, targets = mb_ct, mask = mb_cm)
+            ratio = (lp_now - mb_lp0).clamp(-10., 10.).exp()
+            p_loss = -torch.minimum(ratio * mb_adv, ratio.clamp(1. - clip_eps, 1. + clip_eps) * mb_adv).mean() - ent
 
-                    actor_opt.zero_grad(set_to_none = True)
-                    p_loss.backward()
-                    clip_grad_norm_(params + [log_std], 1.)
-                    actor_opt.step()
+            if exists(contact_head) and exists(mb_cm) and mb_cm.any():
+                p_loss = p_loss + contact_aux_weight * contact_head(policy.latent(mb_f), mb_a, targets = mb_ct, mask = mb_cm)
+
+            actor_opt.zero_grad(set_to_none = True)
+            p_loss.backward()
+            clip_grad_norm_(params + [log_std], 1.)
+            actor_opt.step()
+
+        if is_rec:
+            adv_n = (adv - adv.mean()) / (adv.std() + 1e-6)
+            mb_envs = max(1, min(8, N))
+
+            for _ in range(4):
+                env_perm = torch.randperm(N)
+                for start in range(0, N, mb_envs):
+                    ei = env_perm[start : start + mb_envs]
+                    ei_dev = ei.to(device)
+
+                    mb_s = rearrange(states_buf[:, ei], 't b d -> (t b) d').to(device)
+                    mb_ret = rearrange(rets[:, ei], 't b -> (t b)').to(device)
+                    step_critic(mb_s, mb_ret)
+
+                    if update_actor:
+                        mb_f = rearrange(feats_buf[:, ei_dev], 't b d -> b t d')
+                        mb_rb = rearrange(reset_before_buf[:, ei], 't b -> b t').to(device)
+                        mb_a = rearrange(acts_buf[:, ei], 't b a -> b t a').to(device)
+                        mb_lp0 = rearrange(logp_buf[:, ei], 't b -> b t').to(device)
+                        mb_adv = rearrange(adv_n[:, ei], 't b -> b t').to(device)
+
+                        mb_eps0 = rearrange(eps0_buf[:, ei], 't b a -> b t a').to(device) if has_ar else None
+
+                        mu_seq, _ = policy.forward_seq(mb_f, h0_roll[:, ei_dev], mb_rb)
+                        step_actor(mu_seq, mb_a, mb_lp0, mb_adv, mb_eps0 = mb_eps0, mb_rb = mb_rb)
+        else:
+            for _ in range(4):
+                perm = torch.randperm(T * N)
+                for start in range(0, T * N, 256):
+                    idx = perm[start : start + 256]
+                    mb_f = f_flat[idx.to(device)]
+                    mb_s, mb_a = s_flat[idx].to(device), a_flat[idx].to(device)
+                    mb_sk, mb_lp0 = sk_flat[idx].to(device), lp_flat[idx].to(device)
+                    mb_adv, mb_ret = adv_flat[idx].to(device), ret_flat[idx].to(device)
+                    mb_ct, mb_cm = (c_tgts[idx].to(device), c_msk[idx].to(device)) if exists(contact_head) else (None, None)
+
+                    step_critic(mb_s, mb_ret, mb_ct, mb_cm)
+
+                    if update_actor:
+                        mb_eps0 = eps0_flat[idx].to(device) if has_ar else None
+                        mb_rb = rb_flat[idx].to(device) if has_ar else None
+                        step_actor(
+                            policy(mb_f), mb_a, mb_lp0, mb_adv,
+                            mb_sk = mb_sk, mb_f = mb_f, mb_ct = mb_ct, mb_cm = mb_cm,
+                            mb_eps0 = mb_eps0, mb_rb = mb_rb
+                        )
 
         if use_bptt and update_actor and exists(buf) and len(buf) >= 512:
             ppo_ref = [p.detach() - b for p, b in zip(params, before_ppo)]
@@ -2789,7 +2930,7 @@ def train_ppo_cotrain(
 
         if it % 10 == 0:
             clear_accel_cache(device)
-        if it % 20 == 0 or it == iters:
+        if it % 10 == 0 or it == iters:
             tag = 'COTRAIN' if cotrain else 'PPO'
             dt_s = time.perf_counter() - t0
             print(f'  [{task.name} {tag} it {it:3d}/{iters}] steps={total_steps:6d} r={float(rews_buf.mean()):+.3f} ({dt_s:.1f}s)', flush = True)
@@ -2846,24 +2987,35 @@ def _run_training(
                 break
         out_dir = root / '_commanders' / task.name
         same_resume = False
+        same_sensor_ws = False
     else:
         spec = task.skill_spec()
         out_dir = root / task.name
         base_trunk, base_hash = ensure_base_init(spec, root, seed = 0)
         policy = SkillActor(spec, sensor_encoder = make_sensor_encoder(spec), dim_sensor_embed = int(spec.sensor_cfg.get('dim_embed', 128))).to(dev)
         same_resume = exists(warmstart_from) and Path(warmstart_from).resolve() == out_dir.resolve()
+        same_sensor_ws = False
         if exists(warmstart_from):
             ws_a, ws_s, _ = load_skill(warmstart_from, device = dev, sensor_encoder_factory = make_sensor_encoder)
             if ws_s.sensor_type == spec.sensor_type and ws_s.dim_sensor == spec.dim_sensor:
                 policy.load_state_dict(ws_a.state_dict())
+                same_sensor_ws = True
             else:
                 policy.load_trunk_state_dict(ws_a.trunk_state_dict())
         else:
             policy.load_trunk_state_dict(base_trunk)
+            if exists(policy.sensor_encoder):
+                torch.nn.init.orthogonal_(policy.sensor_to_hid[-1].weight, gain = 0.20)
+                torch.nn.init.orthogonal_(policy.sensor_to_act.weight, gain = 0.02)
 
     out_dir.mkdir(parents = True, exist_ok = True)
     model = task.compile_model()
-    cam_rig = SpiderEyesRig(model, num_envs, {'ball_geom': BALL_RGBA}) if task.use_vision else None
+    if task.use_stereo_vision:
+        cam_rig = StereoEyesRig(model, num_envs, render_every = task.stereo_render_every)
+    elif task.use_vision:
+        cam_rig = SpiderEyesRig(model, num_envs, {'ball_geom': BALL_RGBA})
+    else:
+        cam_rig = None
     envs = MicroDuckEnvs(model, task, bank = bank, num_envs = num_envs, seed = seed, cam_rig = cam_rig)
 
     if use_wm and is_cmd:
@@ -2955,6 +3107,7 @@ def _run_training(
         if same_resume:
             ev0 = evaluate_policy(model, task, policy, dev, skills_root = root, cam_rig = cam_rig, seed = 91_000)
             best_score, best_metrics = float(ev0.get('primary_score', 0.)), ev0
+            print(f'[{task.name} INIT it   0] {ev0}', flush = True)
 
         if algo == 'supermimic':
             train_wm_bptt(
@@ -2973,6 +3126,7 @@ def _run_training(
                 emp = emp,
                 cotrain = (algo == 'cotrain'), cotrain_stop_frac = cotrain_stop_frac, bptt_updates = bptt_updates,
                 warmstart = exists(warmstart_from), same_resume = same_resume,
+                same_sensor_warmstart = same_sensor_ws if not is_cmd else False,
                 iters = iters, rollout_steps = rollout_steps, eval_every = eval_every,
                 eval_and_save = eval_and_save, device = dev
             )

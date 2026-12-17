@@ -10,9 +10,9 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 from torch import Tensor, as_tensor, cat
-from torch.nn import Linear, Module, Sequential, SiLU, init
+from torch.nn import GRU, Linear, Module, Sequential, SiLU, init
 
-from einops import rearrange
+from einops import einsum, pack, rearrange, reduce, unpack
 from torch_einops_utils import pad_right_at_dim, safe_cat
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
 
@@ -54,6 +54,48 @@ def _spec_from_dict(cls, data: dict):
         kwargs['sensor_type'] = 'custom'
 
     return cls(**kwargs)
+
+def _init_gru(gru: GRU):
+    for name, param in gru.named_parameters():
+        if 'weight_' in name:
+            init.orthogonal_(param, gain = 1.)
+        elif 'bias' in name:
+            init.zeros_(param)
+
+def _mask_hidden(hidden: Tensor, reset: Tensor) -> Tensor:
+    keep = (~reset.bool()).to(hidden.dtype)
+    return einsum(hidden, keep, 'l b d, b -> l b d')
+
+def _run_gru_segments(
+    gru: GRU,
+    seq: Tensor,
+    hidden: Tensor,
+    reset_before: Tensor | None = None
+) -> tuple[Tensor, Tensor]:
+    if not exists(reset_before):
+        return gru(seq, hidden)
+
+    reset = reset_before.bool()
+    assert reset.shape == seq.shape[:2], 'reset_before must match (batch, time)'
+
+    if reset[:, 0].any():
+        hidden = _mask_hidden(hidden, reset[:, 0])
+
+    cuts = torch.nonzero(reset[:, 1:].any(dim = 0), as_tuple = True)[0].tolist()
+    if not cuts:
+        return gru(seq, hidden)
+
+    bounds = [0, *(c + 1 for c in cuts), seq.shape[1]]
+    segments = []
+
+    for start, end in zip(bounds[:-1], bounds[1:]):
+        if start > 0:
+            hidden = _mask_hidden(hidden, reset[:, start])
+
+        seg_out, hidden = gru(seq[:, start:end], hidden)
+        segments.append(seg_out)
+
+    return cat(segments, dim = 1), hidden
 
 def _roll_push(buf: Tensor, value: Tensor, is_first: Tensor) -> Tensor:
     if is_first.all():
@@ -98,6 +140,7 @@ class SkillSpec:
     action_scale: float = 1.
     dim_hidden: int = 256
     depth: int = 3
+    gru_dim: int = 0
     sensor_type: str = 'none'
     dim_sensor: int = 0
     proprio_scale: tuple[float, ...] = ()
@@ -252,10 +295,9 @@ class _PolicyTrunk(Module):
                 init.orthogonal_(layer.weight, gain = gain) if gain > 0. else init.zeros_(layer.weight)
                 init.zeros_(layer.bias)
 
-    def _split_input(self, x: Tensor | tuple[Tensor, ...]) -> tuple[tuple[int, ...], Tensor, Tensor]:
+    def _split_input(self, x: Tensor | tuple[Tensor, ...]):
         x = cat(x, dim = -1) if isinstance(x, (list, tuple)) else x
-        lead = x.shape[:-1]
-        flat = x.reshape(-1, x.shape[-1])
+        flat, ps = pack([x], '* d')
 
         obs_tot = self.obs_window * self.dim_obs_step
         obs_w = rearrange(flat[:, :obs_tot], 'b (w d) -> b w d', w = self.obs_window, d = self.dim_obs_step)
@@ -264,7 +306,7 @@ class _PolicyTrunk(Module):
         if act_flat.shape[-1] < self.dim_act_flat:
             act_flat = pad_right_at_dim(act_flat, self.dim_act_flat - act_flat.shape[-1], dim = -1)
 
-        return lead, obs_w, act_flat
+        return ps, obs_w, act_flat
 
     def _encode_sensor(self, sensor_seq: Tensor) -> tuple[Tensor | None, Tensor | None]:
         if not exists(self.sensor_encoder) or self.dim_sensor <= 0:
@@ -294,6 +336,8 @@ class SkillActor(_PolicyTrunk):
         self.spec = spec
         self.dim_proprio = spec.dim_proprio
         self.dim_cmd = spec.dim_cmd
+        self.gru_dim = int(spec.gru_dim)
+        assert self.gru_dim >= 0, 'gru_dim must be non-negative'
 
         self._init_trunk(
             dim_trunk_in = spec.obs_window * spec.dim_proprio + spec.action_window * spec.dim_action + spec.dim_cmd,
@@ -310,6 +354,34 @@ class SkillActor(_PolicyTrunk):
             dim_sensor_embed = dim_sensor_embed
         )
 
+        self.gru = None
+        self.gru_proj = None
+
+        if self.gru_dim > 0:
+            self.gru = GRU(spec.dim_hidden, self.gru_dim, batch_first = True)
+            _init_gru(self.gru)
+
+            self.gru_proj = Linear(self.gru_dim, spec.dim_hidden)
+            init.orthogonal_(self.gru_proj.weight, gain = 0.25)
+            init.zeros_(self.gru_proj.bias)
+
+    @property
+    def is_recurrent(self) -> bool:
+        return exists(self.gru)
+
+    def init_hidden(
+        self,
+        batch_size: int,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None
+    ) -> Tensor | None:
+        if not self.is_recurrent:
+            return None
+
+        dev = default(device, self.proprio_inv_scale.device)
+        dt = default(dtype, self.proprio_inv_scale.dtype)
+        return torch.zeros((1, batch_size, self.gru_dim), device = dev, dtype = dt)
+
     def trunk_state_dict(self) -> dict[str, Tensor]:
         return {k: v.detach().clone() for k, v in self.net.state_dict().items()}
 
@@ -317,23 +389,65 @@ class SkillActor(_PolicyTrunk):
         self.net.load_state_dict(state_dict)
 
     def _prepare(self, x: Tensor | tuple[Tensor, ...]):
-        lead, obs_w, act_flat = self._split_input(x)
+        ps, obs_w, act_flat = self._split_input(x)
         proprio = obs_w[:, :, :self.dim_proprio] * self.proprio_inv_scale
         cmd = obs_w[:, -1, self.dim_proprio : self.dim_proprio + self.dim_cmd]
         trunk_in = cat((rearrange(proprio, 'b w d -> b (w d)'), act_flat, cmd), dim = -1)
         s_hid, s_act = self._encode_sensor(obs_w[:, :, self.dim_proprio + self.dim_cmd:])
-        return lead, trunk_in, s_hid, s_act
+        return ps, trunk_in, s_hid, s_act
 
-    def latent(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
-        lead, trunk_in, s_hid, _ = self._prepare(x)
-        return self._run_hidden(trunk_in, s_hid).reshape(*lead, self.dim_hidden)
-
-    def forward(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
-        lead, trunk_in, s_hid, s_act = self._prepare(x)
-        out = self.net.layers[-1](self._run_hidden(trunk_in, s_hid))
+    def _decode_head(self, hid: Tensor, s_act: Tensor | None) -> Tensor:
+        out = self.net.layers[-1](hid)
         if exists(s_act):
             out = out + s_act
-        return out.tanh().reshape(*lead, self.dim_action)
+        return out.tanh()
+
+    def latent(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
+        ps, trunk_in, s_hid, _ = self._prepare(x)
+        out, = unpack(self._run_hidden(trunk_in, s_hid), ps, '* d')
+        return out
+
+    def step_hidden(
+        self,
+        x: Tensor | tuple[Tensor, ...],
+        h: Tensor | None = None
+    ) -> tuple[Tensor, Tensor | None]:
+        ps, trunk_in, s_hid, s_act = self._prepare(x)
+        hid = self._run_hidden(trunk_in, s_hid)
+        h_next = None
+
+        if self.is_recurrent:
+            h = default(h, self.init_hidden(hid.shape[0], device = hid.device, dtype = hid.dtype))
+            gru_out, h_next = self.gru(rearrange(hid, 'b d -> b 1 d'), h)
+            hid = hid + self.gru_proj(rearrange(gru_out, 'b 1 d -> b d'))
+
+        out, = unpack(self._decode_head(hid, s_act), ps, '* a')
+        return out, h_next
+
+    def forward_seq(
+        self,
+        x_seq: Tensor,
+        h0: Tensor | None = None,
+        reset_before: Tensor | None = None
+    ) -> tuple[Tensor, Tensor | None]:
+        assert x_seq.ndim == 3, 'forward_seq expects (batch, time, dim) input'
+        batch = x_seq.shape[0]
+
+        _, trunk_in, s_hid, s_act = self._prepare(rearrange(x_seq, 'b t d -> (b t) d'))
+        hid = rearrange(self._run_hidden(trunk_in, s_hid), '(b t) d -> b t d', b = batch)
+        h_last = None
+
+        if self.is_recurrent:
+            h = default(h0, self.init_hidden(batch, device = hid.device, dtype = hid.dtype))
+            gru_out, h_last = _run_gru_segments(self.gru, hid, h, reset_before)
+            hid = hid + self.gru_proj(gru_out)
+
+        out_flat = self._decode_head(rearrange(hid, 'b t d -> (b t) d'), s_act)
+        return rearrange(out_flat, '(b t) a -> b t a', b = batch), h_last
+
+    def forward(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
+        out, _ = self.step_hidden(x, None)
+        return out
 
 # higher-level commander & differentiable macro world model
 
@@ -403,7 +517,7 @@ class SkillCommander(_PolicyTrunk):
         return True
 
     def _prepare(self, x: Tensor | tuple[Tensor, ...]):
-        lead, obs_w, act_flat = self._split_input(x)
+        ps, obs_w, act_flat = self._split_input(x)
         i_p = self.dim_proprio
         i_f = i_p + self.dim_feedback
         i_g = i_f + self.dim_goal
@@ -420,14 +534,15 @@ class SkillCommander(_PolicyTrunk):
             inert = self.inertial_head(rearrange(proprio[:, -self.inertial_frames:, :6], 'b w d -> b (w d)'))
 
         s_hid, s_act = self._encode_sensor(obs_w[:, :, i_g:])
-        return lead, trunk_in, goal, inert, s_hid, s_act
+        return ps, trunk_in, goal, inert, s_hid, s_act
 
     def latent(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
-        lead, trunk_in, _, _, s_hid, _ = self._prepare(x)
-        return self._run_hidden(trunk_in, s_hid).reshape(*lead, self.dim_hidden)
+        ps, trunk_in, _, _, s_hid, _ = self._prepare(x)
+        out, = unpack(self._run_hidden(trunk_in, s_hid), ps, '* d')
+        return out
 
     def forward(self, x: Tensor | tuple[Tensor, ...]) -> Tensor:
-        lead, trunk_in, goal, inert, s_hid, s_act = self._prepare(x)
+        ps, trunk_in, goal, inert, s_hid, s_act = self._prepare(x)
         raw = self.net.layers[-1](self._run_hidden(trunk_in, s_hid))
         if exists(s_act):
             raw = raw + s_act
@@ -440,7 +555,8 @@ class SkillCommander(_PolicyTrunk):
             cmd = (goal + 0.5 * cmd).clamp(-1., 1.)
 
         parts = [logits, cmd, raw[:, k + dc:].tanh()] if self.spec.use_residual else [logits, cmd]
-        return cat(parts, dim = -1).reshape(*lead, self.dim_action)
+        out, = unpack(cat(parts, dim = -1), ps, '* a')
+        return out
 
     def decode(self, macro_action: Tensor) -> CommanderDecision:
         k, dc = self.num_skills, self.dim_cmd
@@ -538,6 +654,7 @@ class SkillBank:
         self.prev_cmd = torch.zeros((self.batch_size, self.spec.dim_cmd), device = self.device)
         self.fade_counter = torch.zeros(self.batch_size, dtype = torch.long, device = self.device)
         self.fade_total = torch.full((self.batch_size,), self.crossfade_steps, dtype = torch.long, device = self.device)
+        self.hiddens = [a.init_hidden(self.batch_size, device = self.device) for a in self.actors]
 
     @classmethod
     def from_folder(
@@ -572,6 +689,11 @@ class SkillBank:
         one_hot = F.one_hot(self.prev_skill.clamp(min = 0), self.num_skills).float() * has_prev
         return cat((one_hot, self.prev_cmd), dim = -1)
 
+    def _reset_hidden(self, idx: int, mask: Tensor):
+        h = self.hiddens[idx]
+        if exists(h) and mask.any():
+            h[:, mask] = 0.
+
     def reset(self, done: Tensor | None = None):
         if not exists(done):
             done = torch.ones(self.batch_size, dtype = torch.bool, device = self.device)
@@ -593,6 +715,8 @@ class SkillBank:
         self.prev_cmd[done] = 0.
         self.fade_counter[done] = 0
         self.fade_total[done] = self.crossfade_steps
+        for idx in range(self.num_skills):
+            self._reset_hidden(idx, done)
 
     def _eval_skill(self, idx: int, mask: Tensor) -> Tensor:
         parts = [self.prop_buf[mask], self.cmd_buf[mask] * self.cmd_masks[idx]]
@@ -601,7 +725,16 @@ class SkillBank:
 
         obs_flat = rearrange(cat(parts, dim = -1), 'b w d -> b (w d)')
         act_flat = rearrange(self.act_buf[mask], 'b w d -> b (w d)')
-        return self.actors[idx](safe_cat((obs_flat, act_flat), dim = -1))
+        feat = safe_cat((obs_flat, act_flat), dim = -1)
+
+        actor = self.actors[idx]
+        if actor.is_recurrent:
+            h_in = self.hiddens[idx][:, mask]
+            out, h_next = actor.step_hidden(feat, h_in)
+            self.hiddens[idx][:, mask] = h_next
+            return out
+
+        return actor(feat)
 
     def _lookup_sensor(self, key: tuple[str, int], sensors: dict[str, Tensor] | Tensor | None) -> Tensor:
         sensor_type, dim_sensor = key
@@ -625,13 +758,14 @@ class SkillBank:
 
     def _route_soft(self, skill_weights: Tensor) -> Tensor:
         w = as_tensor(skill_weights, dtype = torch.float32, device = self.device)
-        w = w / w.sum(dim = -1, keepdim = True).clamp(min = 1e-8)
+        w = w / reduce(w, 'b s -> b 1', 'sum').clamp(min = 1e-8)
 
         action = torch.zeros((self.batch_size, self.spec.dim_action), device = self.device)
-        for si in range(self.num_skills):
-            active = w[:, si] > 1e-4
+        for idx in range(self.num_skills):
+            active = w[:, idx] > 1e-4
+            self._reset_hidden(idx, ~active)
             if active.any():
-                action[active] = action[active] + w[active, si : si + 1] * self._eval_skill(si, active)
+                action[active] = action[active] + w[active, idx : idx + 1] * self._eval_skill(idx, active)
 
         self.prev_skill[:] = w.argmax(dim = -1)
         return action
@@ -642,13 +776,17 @@ class SkillBank:
         else:
             sk = torch.zeros(self.batch_size, dtype = torch.long, device = self.device)
 
-        action = torch.zeros((self.batch_size, self.spec.dim_action), device = self.device)
-        for si in range(self.num_skills):
-            mask = (sk == si)
-            if mask.any():
-                action[mask] = self._eval_skill(si, mask)
-
         switched = (self.prev_skill >= 0) & (sk != self.prev_skill)
+        if switched.any():
+            for idx in range(self.num_skills):
+                self._reset_hidden(idx, switched & (sk == idx))
+
+        action = torch.zeros((self.batch_size, self.spec.dim_action), device = self.device)
+        for idx in range(self.num_skills):
+            mask = (sk == idx)
+            if mask.any():
+                action[mask] = self._eval_skill(idx, mask)
+
         if switched.any():
             leaving_rec = switched & self.is_recovery[self.prev_skill.clamp(min = 0)] & (~self.is_recovery[sk])
             fade_len = torch.where(leaving_rec, self.recovery_crossfade_steps, self.crossfade_steps)
@@ -842,18 +980,22 @@ def load_commander(
     return commander.eval(), spec, ckpt
 
 def _slerp(a: Tensor, b: Tensor, t: float, eps: float = 1e-7) -> Tensor:
-    af, bf = a.float().reshape(-1), b.float().reshape(-1)
+    af, ps = pack([a.float()], '*')
+    bf, _ = pack([b.float()], '*')
     na, nb = af.norm(), bf.norm()
     if na < eps or nb < eps:
         return torch.lerp(a.float(), b.float(), t).to(a.dtype)
 
-    omega = torch.acos((af @ bf / (na * nb)).clamp(-1. + eps, 1. - eps))
+    cos_theta = (einsum(af, bf, 'i, i ->') / (na * nb)).clamp(-1. + eps, 1. - eps)
+    omega = torch.acos(cos_theta)
     sin_o = torch.sin(omega)
     if sin_o.abs() < 1e-5:
         out = torch.lerp(af, bf, t)
     else:
         out = (torch.sin((1. - t) * omega) * af + torch.sin(t * omega) * bf) / sin_o
-    return out.reshape_as(a).to(a.dtype)
+
+    out, = unpack(out, ps, '*')
+    return out.to(a.dtype)
 
 def _ties_deltas(
     deltas: list[Tensor],
@@ -870,14 +1012,19 @@ def _ties_deltas(
             x = x * keep / max(1e-6, 1. - dare_drop)
         if 0. < density < 1. and x.numel() > 1:
             k = max(1, int(round(density * x.numel())))
-            thr = torch.topk(x.abs().reshape(-1), k).values[-1]
+            flat_abs, _ = pack([x.abs()], '*')
+            thr = torch.topk(flat_abs, k).values[-1]
             x = torch.where(x.abs() >= thr, x, torch.zeros_like(x))
         proc.append(w * x)
 
     stacked = torch.stack(proc, dim = 0)
-    elected = torch.sign(stacked.sum(dim = 0)).unsqueeze(0)
+    elected = torch.sign(reduce(stacked, 'm ... -> 1 ...', 'sum'))
     agree = (torch.sign(stacked) == elected) & (stacked != 0)
-    mean_agree = (stacked * agree.float()).sum(dim = 0) / agree.float().sum(dim = 0).clamp(min = 1.)
+    agree_f = agree.float()
+    mean_agree = (
+        reduce(stacked * agree_f, 'm ... -> ...', 'sum')
+        / reduce(agree_f, 'm ... -> ...', 'sum').clamp(min = 1.)
+    )
     return torch.where(agree.any(dim = 0), mean_agree, torch.zeros_like(mean_agree))
 
 def _merge_param(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from einops import rearrange, reduce
 import pytest
 import torch
 
@@ -27,6 +28,7 @@ def make_spec(
     *,
     sensor_type: str = 'none',
     dim_sensor: int = 0,
+    gru_dim: int = 0,
     entry_upright_min: float = 0.8,
     cmd_mask: tuple[float, ...] = ()
 ) -> SkillSpec:
@@ -40,6 +42,7 @@ def make_spec(
         action_window = 3,
         dim_hidden = 64,
         depth = 2,
+        gru_dim = gru_dim,
         sensor_type = sensor_type,
         dim_sensor = dim_sensor,
         proprio_scale = (1.,) * 3 + (5.,) * 3 + (1.,) * 14 + (10.,) * 14,
@@ -72,8 +75,14 @@ def test_shared_trunk_and_zero_init_sensor_port():
     sens = torch.randn(4, 6, 24)
     act = torch.randn(4, 3, 14)
 
-    x_p = torch.cat((torch.cat((prop, cmd), dim = -1).reshape(4, -1), act.reshape(4, -1)), dim = -1)
-    x_v = torch.cat((torch.cat((prop, cmd, sens), dim = -1).reshape(4, -1), act.reshape(4, -1)), dim = -1)
+    x_p = torch.cat((
+        rearrange(torch.cat((prop, cmd), dim = -1), 'b w d -> b (w d)'),
+        rearrange(act, 'b w d -> b (w d)')
+    ), dim = -1)
+    x_v = torch.cat((
+        rearrange(torch.cat((prop, cmd, sens), dim = -1), 'b w d -> b (w d)'),
+        rearrange(act, 'b w d -> b (w d)')
+    ), dim = -1)
 
     with torch.no_grad():
         assert torch.allclose(actor_p(x_p), actor_v(x_v), atol = 1e-6)
@@ -219,6 +228,9 @@ def test_commander_macro_world_model_bptt_and_io(tmp_path, num_skills: int, rout
             torch.zeros((*s.shape[:-1], 16))
         ), dim = -1)
 
+    def reward_fn(ns, *_, **__):
+        return -reduce(ns[..., :3].square(), '... d -> ...', 'mean')
+
     sm = SuperMimic(
         actor = commander,
         world_model = macro_wm,
@@ -227,7 +239,7 @@ def test_commander_macro_world_model_bptt_and_io(tmp_path, num_skills: int, rout
         obs_history = commander.obs_history,
         action_history = commander.action_history,
         obs_normalizer = False,
-        reward_fn = lambda ns, *_, **__: -ns[..., :3].square().mean(dim = -1)
+        reward_fn = reward_fn
     )
     rollout = sm(torch.randn(4, dim_state), num_rollout_timesteps = 5)
     loss = sm.actor_loss(rollout.rewards, final_state = rollout.states[:, -1])
@@ -262,8 +274,8 @@ def test_microduck_skills_and_gauntlet_smoke(tmp_path):
 
     img = torch.full((1, 3, SPIDER_H, SPIDER_W), 0.2)
     rear_c = (SPIDER_W // 2) + 5
-    img[0, :, 4:6, rear_c - 1 : rear_c + 1] = torch.tensor([1., 0.28, 0.03]).view(3, 1, 1)
-    cues = extract_spider_cues(img.reshape(1, -1))
+    img[0, :, 4:6, rear_c - 1 : rear_c + 1] = rearrange(torch.tensor([1., 0.28, 0.03]), 'c -> c 1 1')
+    cues = extract_spider_cues(rearrange(img, 'b c h w -> b (c h w)'))
     assert float(cues[0, 0]) > 0.90 and float(cues[0, 2]) < -0.90
 
     sigs = []
@@ -326,3 +338,62 @@ def test_external_task_plugin_and_four_skill_bank(tmp_path):
     assert bank.num_skills == 5
     out = bank.step(torch.zeros(2, 34), skill_ids = torch.tensor([3, 4]))
     assert out.shape == (2, 14) and torch.isfinite(out).all()
+
+def test_recurrent_skill_actor_seq_matches_step_and_io(tmp_path):
+    from supermimic_pytorch import load_skill
+
+    spec = make_spec('look_rec', sensor_type = 'dummy', dim_sensor = 24, gru_dim = 32)
+    actor = SkillActor(spec, sensor_encoder = dummy_enc(spec), dim_sensor_embed = 32).eval()
+    assert actor.is_recurrent
+
+    batch, seq_len = 3, 12
+    dim_feat = actor.obs_window * actor.dim_obs_step + actor.dim_act_flat
+    inputs = torch.randn(batch, seq_len, dim_feat)
+    resets = torch.zeros(batch, seq_len, dtype = torch.bool)
+    resets[0, 4] = True
+    resets[2, 7] = True
+
+    with torch.no_grad():
+        seq_out, seq_hidden = actor.forward_seq(inputs, actor.init_hidden(batch), resets)
+        hidden = actor.init_hidden(batch)
+        step_outs = []
+
+        for t in range(seq_len):
+            if resets[:, t].any():
+                hidden[:, resets[:, t]] = 0.
+            out_t, hidden = actor.step_hidden(inputs[:, t], hidden)
+            step_outs.append(out_t)
+
+        step_out = torch.stack(step_outs, dim = 1)
+
+    assert torch.allclose(seq_out, step_out, atol = 1e-5)
+    assert torch.allclose(seq_hidden, hidden, atol = 1e-5)
+
+    save_skill(tmp_path / 'look_rec', actor)
+    loaded, loaded_spec, _ = load_skill(tmp_path / 'look_rec', sensor_encoder_factory = dummy_enc)
+    assert loaded_spec.gru_dim == 32 and loaded.is_recurrent
+
+    with torch.no_grad():
+        loaded_out, _ = loaded.forward_seq(inputs, loaded.init_hidden(batch), resets.float())
+        assert torch.allclose(seq_out, loaded_out, atol = 1e-6)
+
+    save_skill(tmp_path / 'gait_plain', SkillActor(make_spec('gait_plain')))
+    bank = SkillBank.from_folder(tmp_path, ['look_rec', 'gait_plain'], batch_size = 2, sensor_encoder_factory = dummy_enc)
+    bank_act = bank.step(
+        torch.randn(2, 34),
+        sensors = dict(dummy = torch.randn(2, 24)),
+        skill_ids = torch.zeros(2, dtype = torch.long)
+    )
+    assert bank_act.shape == (2, 14) and torch.isfinite(bank_act).all() and bank.hiddens[0].abs().sum() > 0.
+
+    # soft routing zeros hidden state for inactive batch slots
+
+    bank.step(
+        torch.randn(2, 34),
+        sensors = dict(dummy = torch.randn(2, 24)),
+        skill_weights = torch.tensor([[1., 0.], [0., 1.]])
+    )
+    assert bank.hiddens[0][:, 0].abs().sum() > 0. and bank.hiddens[0][:, 1].abs().sum() == 0.
+
+    bank.reset()
+    assert bank.hiddens[0].abs().sum() == 0.
