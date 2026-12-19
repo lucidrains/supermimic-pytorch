@@ -397,3 +397,98 @@ def test_recurrent_skill_actor_seq_matches_step_and_io(tmp_path):
 
     bank.reset()
     assert bank.hiddens[0].abs().sum() == 0.
+
+def test_backwalk_skill_and_bidirectional_gait(tmp_path):
+    from train_microduck import MicroDuckReward
+    from train_microduck_skill import (
+        DIM_CORE_STATE,
+        TASKS,
+        MicroDuckEnvs,
+        make_sensor_encoder,
+        resolve_task
+    )
+
+    assert 'backwalk' in TASKS
+
+    backwalk = resolve_task('backwalk', TASKS)
+    gait_fwd = resolve_task('gait', TASKS)
+    gait_bidir = resolve_task('gait', TASKS, bidirectional = True)
+
+    assert backwalk.skill_spec().trunk_signature() == gait_fwd.skill_spec().trunk_signature()
+
+    def make_standing_state(vx: float, cmd_x: float) -> torch.Tensor:
+        state = torch.zeros(1, 8, DIM_CORE_STATE + 4)
+        state[..., 2] = -1.
+        state[..., 34] = vx
+        state[..., 37] = 0.115
+        state[..., 40:42] = 1.
+        state[..., 46] = 0.23
+        state[..., DIM_CORE_STATE] = cmd_x
+        return state
+
+    # backwalk reward prefers negative vx with negative dR/dvx at vx = 0
+
+    bw_rew = backwalk.make_reward()
+    r_back = bw_rew(make_standing_state(-0.15, -0.85)).mean()
+    r_zero = bw_rew(make_standing_state(0., -0.85)).mean()
+    r_fwd = bw_rew(make_standing_state(0.15, -0.85)).mean()
+    assert r_back > r_zero > r_fwd
+
+    grad_state = make_standing_state(0., -0.85).requires_grad_(True)
+    bw_rew(grad_state).mean().backward()
+    assert float(grad_state.grad[..., 34].mean()) < 0.
+
+    # bidirectional gait tracks both signs symmetrically with zero bias at cmd_x = 0
+
+    gait_rew = gait_bidir.make_reward()
+    assert gait_rew(make_standing_state(0.15, 0.85)).mean() > gait_rew(make_standing_state(-0.15, 0.85)).mean()
+    assert gait_rew(make_standing_state(-0.15, -0.85)).mean() > gait_rew(make_standing_state(0.15, -0.85)).mean()
+    assert torch.allclose(
+        gait_rew(make_standing_state(0.05, 0.)),
+        gait_rew(make_standing_state(-0.05, 0.)),
+        atol = 1e-6
+    )
+
+    # standalone MicroDuckReward supports negative cmd_x
+
+    base_state = torch.zeros(1, 8, 46)
+    base_state[..., 2] = -1.
+    base_state[..., 37] = 0.115
+    base_state[..., 40:42] = 1.
+
+    neg_state = base_state.clone()
+    neg_state[..., 34] = -0.15
+
+    pos_state = base_state.clone()
+    pos_state[..., 34] = 0.15
+
+    md_back = MicroDuckReward(command = (-0.15, 0.))
+    assert md_back(neg_state).mean() > md_back(base_state).mean() > md_back(pos_state).mean()
+
+    # smoke step & eval metrics in MuJoCo
+
+    for task in (backwalk, gait_bidir):
+        envs = MicroDuckEnvs(task.compile_model(), task, num_envs = 4, seed = 0, eval_mode = True)
+        for _ in range(4):
+            ns, _, _, _, _, _ = envs.step(torch.zeros(4, 14).numpy(), auto_reset = False)
+            assert ns.shape == (4, envs.dim_state)
+            assert torch.isfinite(task.make_reward()(torch.from_numpy(ns)[:, None, :])).all()
+
+    assert gait_bidir.is_discontinuity(gait_bidir.BIDIR_FLIP_STEP - 1)
+    assert not gait_bidir.is_discontinuity(gait_bidir.BIDIR_FLIP_STEP)
+
+    # backwalk plugs into SkillBank alongside gait
+
+    for task in (gait_fwd, backwalk):
+        sp = task.skill_spec()
+        save_skill(tmp_path / sp.name, SkillActor(sp, sensor_encoder = make_sensor_encoder(sp)))
+
+    bank = SkillBank.from_folder(
+        tmp_path,
+        ['gait', 'backwalk'],
+        batch_size = 2,
+        sensor_encoder_factory = make_sensor_encoder
+    )
+    cmd = torch.tensor([[0.85, 0., 0., 0.], [-0.85, 0., 0., 0.]])
+    out = bank.step(torch.zeros(2, 34), cmd = cmd, skill_ids = torch.tensor([0, 1]))
+    assert out.shape == (2, 14) and torch.isfinite(out).all()

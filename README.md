@@ -172,6 +172,15 @@ $ uv run train_microduck_skill.py eval_skill --task look_ball
 
 <a href="./assets/microduck/microduck_look_ball.mp4"><img src="./assets/microduck/microduck_look_ball.webp" width="700px"></img></a>
 
+MicroDuck backward walking (`backwalk`) - trains a proprioceptive backward-walking skill (`microduck_skills/backwalk.py`) from scratch with SuperMimic WM-BPTT + 2-foot anticipatory contact prediction (`0.94 m` mean backward travel across straight and curved commands, `0.038 m/s` velocity MAE, `100%` survival, `98.4%` flat soles; also supports `--task gait --bidirectional=True` or `train_microduck.py --backwards`):
+
+```bash
+$ uv run train_microduck_skill.py train --task backwalk --algo supermimic
+$ uv run train_microduck_skill.py eval_skill --task backwalk
+```
+
+<a href="./assets/microduck/microduck_backwalk.mp4"><img src="./assets/microduck/microduck_backwalk.webp" width="700px"></img></a>
+
 ### MicroDuck 1v1 Self-Play Soccer
 
 1v1 stereovision soccer self-play (`train_microduck_soccer.py`) - trains a 2.5 Hz onboard-only 2-eye stereo GRU commander over 9 MicroDuck skills (`sprint`, `standup`, `kick`, `strafe`, `chase_ball`, `dribble`, `orbit_ball`, `spin`, `look_ball`) with `SuperMimic` macro world-model BPTT, `x-ppo` HPO, and an Elo-PFSP self-play league:

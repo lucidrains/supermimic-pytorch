@@ -24,6 +24,8 @@
 Unified MicroDuck skill & commander harness (gait, standup, dodge, spin, stereo soccer skills, or external Task -> commander).
 
   uv run train_microduck_skill.py train --task gait --algo supermimic
+  uv run train_microduck_skill.py train --task backwalk --algo supermimic
+  uv run train_microduck_skill.py train --task gait --bidirectional=True --algo supermimic
   uv run train_microduck_skill.py train --task standup --algo supermimic
   uv run train_microduck_skill.py train --task dodge --algo cotrain --warmstart_from ./skills/gait
   uv run train_microduck_skill.py train --task spin --algo supermimic

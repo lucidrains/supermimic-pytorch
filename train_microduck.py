@@ -23,6 +23,9 @@ and no privileged root velocity in the deployable actor.
 
 Pass --use_contact_aux to enable 2-foot anticipatory contact prediction (0.40s lookahead):
     uv run train_microduck.py --use_contact_aux
+
+Pass --backwards (or --cmd_x -0.15) to train a backward walking gait:
+    uv run train_microduck.py --backwards --use_contact_aux
 """
 
 from __future__ import annotations
@@ -46,13 +49,13 @@ import numpy as np
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor, as_tensor
+from torch import Tensor, as_tensor, cat
 from torch.nn import Module, SiLU, init
 from torch.nn.utils import clip_grad_norm_, clip_grad_value_
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
-from einops import rearrange
+from einops import einsum, rearrange, reduce, repeat
 from ema_pytorch import EMA
 from memmap_replay_buffer import StreamReplayBuffer
 from torch_einops_utils import frozen, pad_right_at_dim, safe_cat, temp_eval
@@ -95,6 +98,16 @@ DIM_STATE = 46
 
 def exists(v):
     return v is not None
+
+def default(v, d):
+    return v if exists(v) else d
+
+def command_sign(cmd_x: float, eps: float = 1e-6) -> float:
+    if cmd_x < -eps:
+        return -1.
+    if cmd_x > eps:
+        return 1.
+    return 0.
 
 def select_device(device_str: str | None = None) -> torch.device:
     if exists(device_str):
@@ -256,49 +269,88 @@ class MicroDuckReward(Module):
     def __init__(self, command: tuple[float, float] = COMMAND_DEFAULT):
         super().__init__()
         self.cmd_x, self.cmd_w = map(float, command)
+        self.dir_sign = command_sign(self.cmd_x)
+
         self.register_buffer('leg_stds', as_tensor(POSE_STDS[LEG_MASK] * 1.5, dtype = torch.float32))
         self.register_buffer('leg_idx', as_tensor(np.flatnonzero(LEG_MASK), dtype = torch.long))
         self.register_buffer('head_idx', as_tensor(np.flatnonzero(~LEG_MASK), dtype = torch.long))
 
     def forward(self, next_states: Tensor, references = None, *, actions = None, past_actions = None, **_) -> Tensor:
         ang = next_states[..., 3:6]
-        q_rel, dq = next_states[..., 6:20], next_states[..., 20:34]
+        q_rel = next_states[..., 6:20]
+        dq = next_states[..., 20:34]
         vx, vy, vz, trunk_h = next_states[..., 34], next_states[..., 35], next_states[..., 36], next_states[..., 37]
-        foot_min_z, foot_flat, foot_vxy = next_states[..., 38:40], next_states[..., 40:42].clamp(0., 1.), next_states[..., 42:46]
+        foot_min_z = next_states[..., 38:40]
+        foot_flat = next_states[..., 40:42].clamp(0., 1.)
+        foot_vxy = next_states[..., 42:46]
         upright = (-next_states[..., 2]).clamp(-1., 1.)
 
         stand = torch.sigmoid((upright - 0.82) * 15.) * torch.sigmoid((trunk_h - 0.092) * 60.)
 
         # 1. velocity tracking (zero baseline at vx = 0) & upright survival
+
         v0 = math.exp(-(self.cmd_x ** 2) / 0.025)
-        r_vel = stand * (5.0 * (torch.exp(-(vx - self.cmd_x).square() / 0.025) - v0) + 2.4 * torch.tanh(vx / 0.4))
-        r_alive = 0.8 * stand - 5.0 * (1. - upright).square() - 40.0 * F.relu(0.105 - trunk_h).square() - 3.5 * microduck_termination(next_states)
+        ang_sq = einsum(ang, ang, '... d, ... d -> ...')
+        leg_pen = reduce((q_rel.index_select(-1, self.leg_idx) / self.leg_stds).square(), '... d -> ...', 'mean')
+        head_pen = reduce((q_rel.index_select(-1, self.head_idx) / 0.30).square(), '... d -> ...', 'mean')
+
+        r_vel = stand * (
+            5. * (torch.exp(-(vx - self.cmd_x).square() / 0.025) - v0)
+            + 2.4 * self.dir_sign * torch.tanh(vx / 0.4)
+        )
+        r_alive = (
+            0.8 * stand
+            - 5. * (1. - upright).square()
+            - 40. * F.relu(0.105 - trunk_h).square()
+            - 3.5 * microduck_termination(next_states)
+        )
         r_stab = (
-            -2.5 * (ang[..., 2] - self.cmd_w).square() - 2.0 * vy.square() - 1.0 * vz.square()
-            - 0.10 * ang.square().sum(dim = -1)
-            - 0.30 * (q_rel.index_select(-1, self.leg_idx) / self.leg_stds).square().mean(dim = -1)
-            - 0.60 * (q_rel.index_select(-1, self.head_idx) / 0.30).square().mean(dim = -1)
+            -2.5 * (ang[..., 2] - self.cmd_w).square()
+            - 2. * vy.square()
+            - vz.square()
+            - 0.10 * ang_sq
+            - 0.30 * leg_pen
+            - 0.60 * head_pen
         )
 
         # 2. sustained single-foot true sole clearance (0..25mm, linear from 0mm -> strong gradient, unhackable by tiptoe)
+
         clear = (foot_min_z / 0.025).clamp(0., 1.)
         single = clear * (1. - clear.flip(-1))
         sustained = rearrange(F.avg_pool1d(rearrange(single, 'b t f -> b f t'), 7, stride = 1, padding = 3), 'b f t -> b t f')
-        lr_mean = clear.mean(dim = 1, keepdim = True)
-        r_stride = stand * (5.0 * sustained.sum(dim = -1) + 4.0 * lr_mean.min(dim = -1).values - 3.0 * (lr_mean[..., 0] - lr_mean[..., 1]).square())
+        lr_mean = reduce(clear, 'b t f -> b 1 f', 'mean')
+
+        r_stride = stand * (
+            5. * reduce(sustained, '... f -> ...', 'sum')
+            + 4. * reduce(lr_mean, '... f -> ...', 'min')
+            - 3. * (lr_mean[..., 0] - lr_mean[..., 1]).square()
+        )
 
         # 3. flat soles, no flight hopping, no stance foot sliding
-        f_speed_sq = rearrange(foot_vxy, '... (f xy) -> ... f xy', f = 2).square().sum(dim = -1)
-        r_feet = -4.5 * (1. - foot_flat).square().sum(dim = -1) - 3.0 * clear[..., 0] * clear[..., 1] - 0.8 * ((1. - clear) * f_speed_sq).sum(dim = -1)
+
+        foot_vxy = rearrange(foot_vxy, '... (f xy) -> ... f xy', f = 2)
+        foot_spd_sq = einsum(foot_vxy, foot_vxy, '... f xy, ... f xy -> ... f')
+        foot_tilt_sq = reduce((1. - foot_flat).square(), '... f -> ...', 'sum')
+        stance_slip = einsum(1. - clear, foot_spd_sq, '... f, ... f -> ...')
+        r_feet = -4.5 * foot_tilt_sq - 3. * clear[..., 0] * clear[..., 1] - 0.8 * stance_slip
 
         # 4. smooth low-frequency motion (1st + 2nd order action diff & motor velocity)
-        r_smooth = -0.025 * dq.square().mean(dim = -1)
+
+        r_smooth = -0.025 * reduce(dq.square(), '... d -> ...', 'mean')
+
         if exists(actions):
-            pad_prev = past_actions[:, -2:] if (exists(past_actions) and past_actions.shape[1] >= 2) else actions[:, :1].expand(-1, 2, -1)
-            a_seq = torch.cat((pad_prev, actions), dim = 1)
+            has_prev = exists(past_actions) and past_actions.shape[1] >= 2
+            pad_prev = past_actions[:, -2:] if has_prev else repeat(actions[:, :1], 'b 1 d -> b 2 d')
+            a_seq = cat((pad_prev, actions), dim = 1)
             da = a_seq[:, 2:] - a_seq[:, 1:-1]
             d2a = a_seq[:, 2:] - 2. * a_seq[:, 1:-1] + a_seq[:, :-2]
-            r_smooth = r_smooth - 3.0 * da.square().mean(dim = -1) - 2.0 * d2a.square().mean(dim = -1) - 0.03 * actions.square().mean(dim = -1)
+
+            r_smooth = (
+                r_smooth
+                - 3. * reduce(da.square(), '... d -> ...', 'mean')
+                - 2. * reduce(d2a.square(), '... d -> ...', 'mean')
+                - 0.03 * reduce(actions.square(), '... d -> ...', 'mean')
+            )
 
         return (r_vel + r_alive + r_stab + r_stride + r_feet + r_smooth) * 0.25
 
@@ -363,16 +415,32 @@ class MicroDuckDeployPolicy:
 # evaluation & rendering
 
 @torch.no_grad()
-def evaluate_microduck(model, actor, obs_normalizer, device, *, reward_fn: MicroDuckReward | None = None, num_episodes = 8, horizon = 400, reach = 0.35, render_path: Path | None = None) -> dict:
-    envs = MicroDuckEnvs(model, num_envs = num_episodes, horizon = horizon, seed = 99_000, reset_noise_scale = 0.0)
+def evaluate_microduck(
+    model,
+    actor,
+    obs_normalizer,
+    device,
+    *,
+    reward_fn: MicroDuckReward | None = None,
+    num_episodes = 8,
+    horizon = 400,
+    reach = 0.35,
+    render_path: Path | None = None
+) -> dict:
+    dir_sign = (command_sign(reward_fn.cmd_x) or 1.) if exists(reward_fn) else 1.
+    envs = MicroDuckEnvs(model, num_envs = num_episodes, horizon = horizon, seed = 99_000, reset_noise_scale = 0.)
     envs.reset_all(clean = True)
     policy = MicroDuckDeployPolicy(actor, obs_normalizer, num_episodes, device)
 
     alive = np.ones(num_episodes, dtype = bool)
-    x_end, lines, surv = np.zeros(num_episodes), np.zeros(num_episodes, dtype = np.int64), np.zeros(num_episodes, dtype = np.int64)
+    x_end = np.zeros(num_episodes)
+    lines = np.zeros(num_episodes, dtype = np.int64)
+    surv = np.zeros(num_episodes, dtype = np.int64)
     strikes = np.zeros((num_episodes, NUM_FEET), dtype = np.int64)
-    prev_c, prev_x = envs.contacts > 0.5, np.array([d.qpos[0] for d in envs.datas])
-    air_run, peak_clr = np.zeros((num_episodes, NUM_FEET), dtype = np.int64), np.zeros((num_episodes, NUM_FEET))
+    prev_c = envs.contacts > 0.5
+    prev_x = np.array([d.qpos[0] for d in envs.datas])
+    air_run = np.zeros((num_episodes, NUM_FEET), dtype = np.int64)
+    peak_clr = np.zeros((num_episodes, NUM_FEET))
     swing_ms, clear_mm, flats, da_sq = [], [], [], []
     eval_next_states, eval_actions, eval_alive = [], [], []
     prev_act, frames = None, []
@@ -380,8 +448,11 @@ def evaluate_microduck(model, actor, obs_normalizer, device, *, reward_fn: Micro
     renderer = mujoco.Renderer(model, height = 480, width = 640) if exists(render_path) else None
     cam = mujoco.MjvCamera() if exists(render_path) else None
     if exists(cam):
-        cam.type, cam.distance, cam.azimuth, cam.elevation = mujoco.mjtCamera.mjCAMERA_FREE, 1.0, 150, -15
-        cam.lookat[:] = [0.3, 0.0, 0.15]
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.distance = 1.
+        cam.azimuth = 150
+        cam.elevation = -15
+        cam.lookat[:] = [0.3 * dir_sign, 0., 0.15]
 
     with temp_eval(actor):
         for _ in range(horizon):
@@ -419,19 +490,19 @@ def evaluate_microduck(model, actor, obs_normalizer, device, *, reward_fn: Micro
                 prev_c[i] = c
                 x = float(envs.datas[i].qpos[0])
                 if (-next_st[i, 2] >= 0.85) and (next_st[i, 37] >= 0.095):
-                    lines[i] += max(0, math.floor(max(x, 0.) / 0.05) - math.floor(max(prev_x[i], 0.) / 0.05))
+                    lines[i] += max(0, math.floor(max(dir_sign * x, 0.) / 0.05) - math.floor(max(dir_sign * prev_x[i], 0.) / 0.05))
                 prev_x[i], x_end[i] = x, x
                 surv[i] += 1
                 if term[i] or trunc[i]:
                     alive[i] = False
 
-    ev_return = 0.0
+    ev_return = 0.
     if exists(reward_fn) and eval_next_states:
         ns_t = as_tensor(np.stack(eval_next_states, axis = 1), dtype = torch.float32, device = device)
         act_t = as_tensor(np.stack(eval_actions, axis = 1), dtype = torch.float32, device = device)
         alive_t = as_tensor(np.stack(eval_alive, axis = 1), dtype = torch.float32, device = device)
         step_rews = reward_fn(ns_t, actions = act_t)
-        ev_return = (step_rews * alive_t).sum(dim = 1).mean().item()
+        ev_return = reduce(step_rews * alive_t, 'b t -> b', 'sum').mean().item()
 
     if exists(renderer):
         renderer.close()
@@ -445,6 +516,7 @@ def evaluate_microduck(model, actor, obs_normalizer, device, *, reward_fn: Micro
     return dict(
         ev_return = ev_return,
         ev_x = float(x_end.mean()),
+        ev_progress = float((dir_sign * x_end).mean()),
         ev_speed = float(x_end.mean() / max(1e-6, surv.mean() * STEP_DT)),
         ev_lines = float(lines.mean()),
         ev_reach = float((lines * 0.05 >= reach).mean()),
@@ -458,7 +530,7 @@ def evaluate_microduck(model, actor, obs_normalizer, device, *, reward_fn: Micro
         ev_da_rms = float(math.sqrt(np.mean(da_sq))) if da_sq else 0.0,
     )
 
-def save_convergence_plot(history: list[dict], out_path: Path, *, method_label = 'HPO'):
+def save_convergence_plot(history: list[dict], out_path: Path, *, method_label = 'HPO', cmd_x: float = COMMAND_DEFAULT[0]):
     if len(history) < 2:
         return
 
@@ -496,11 +568,14 @@ def save_convergence_plot(history: list[dict], out_path: Path, *, method_label =
     plot_metric(axes[0, 0], 'ev_return', label_base = 'Episode Return', baseline = True)
     axes[0, 0].set(title = 'Episode Return (MicroDuckReward)', xlabel = 'Env steps (k)', ylabel = 'Undiscounted Return')
 
-    # 2. forward distance & speed
+    # 2. distance & speed along commanded direction
+
+    dir_sign = command_sign(cmd_x) or 1.
+    dir_word = 'Backward' if dir_sign < 0. else 'Forward'
     plot_metric(axes[0, 1], 'ev_x', label_base = 'x_end (m)', baseline = True)
-    axes[0, 1].axhline(0.35, color = 'gray', ls = '--', lw = 1.0, alpha = 0.7, label = '0.35m reach')
-    axes[0, 1].axhline(COMMAND_DEFAULT[0] * 400 * STEP_DT, color = '#2a9d8f', ls = ':', lw = 1.0, alpha = 0.8, label = f'{COMMAND_DEFAULT[0]*400*STEP_DT:.2f}m cmd target')
-    axes[0, 1].set(title = 'Forward Distance (8s)', xlabel = 'Env steps (k)', ylabel = 'Meters')
+    axes[0, 1].axhline(dir_sign * 0.35, color = 'gray', ls = '--', lw = 1., alpha = 0.7, label = f'{dir_sign * 0.35:+.2f}m reach')
+    axes[0, 1].axhline(cmd_x * 400 * STEP_DT, color = '#2a9d8f', ls = ':', lw = 1., alpha = 0.8, label = f'{cmd_x * 400 * STEP_DT:+.2f}m cmd target')
+    axes[0, 1].set(title = f'{dir_word} Distance (8s)', xlabel = 'Env steps (k)', ylabel = 'Meters')
 
     # 3. survival & sole flatness
     plot_metric(axes[0, 2], 'ev_survival', scale = 100.0, sm_color = '#2a9d8f', po_color = '#e76f51', label_base = 'Survival %')
@@ -512,11 +587,11 @@ def save_convergence_plot(history: list[dict], out_path: Path, *, method_label =
     plot_metric(axes[1, 0], 'ev_swing_ms', scale = 0.1, sm_color = '#457b9d', po_color = '#6a4c93', label_base = 'Swing (10ms)', marker = 's', ls = '--')
     axes[1, 0].set(title = 'Sole Clearance & Swing Duration', xlabel = 'Env steps (k)', ylabel = 'mm / 10ms')
 
-    # 5. forward speed & smoothness
+    # 5. velocity & smoothness
     plot_metric(axes[1, 1], 'ev_speed', sm_color = '#1f77b4', po_color = '#d62728', label_base = 'Speed (m/s)', baseline = True)
-    axes[1, 1].axhline(COMMAND_DEFAULT[0], color = '#2a9d8f', ls = ':', lw = 1.1, label = f'Target {COMMAND_DEFAULT[0]:.2f} m/s')
+    axes[1, 1].axhline(cmd_x, color = '#2a9d8f', ls = ':', lw = 1.1, label = f'Target {cmd_x:+.2f} m/s')
     plot_metric(axes[1, 1], 'ev_da_rms', sm_color = '#8d99ae', po_color = '#6c757d', label_base = 'Action Δ RMS', marker = 's', ls = '--')
-    axes[1, 1].set(title = 'Forward Speed & Action Smoothness', xlabel = 'Env steps (k)', ylabel = 'm/s / RMS')
+    axes[1, 1].set(title = f'{dir_word} Speed & Action Smoothness', xlabel = 'Env steps (k)', ylabel = 'm/s / RMS')
 
     # 6. phase diagnostics (continuous WM loss across both phases + critic R^2 + action std)
     ax_diag = axes[1, 2]
@@ -576,6 +651,9 @@ def save_convergence_plot(history: list[dict], out_path: Path, *, method_label =
 def train(
     out_dir = './results_microduck',
     seed = 42,
+    cmd_x = COMMAND_DEFAULT[0],
+    cmd_w = COMMAND_DEFAULT[1],
+    backwards = False,
     num_cycles = 1,
     num_iterations = 200,
     sm_continue_iterations = 40,
@@ -625,15 +703,21 @@ def train(
     contact_aux_lr = 3e-4,
     device: str | None = None,
 ):
+    cmd_x = -abs(float(cmd_x)) if backwards else float(cmd_x)
+    cmd_w = float(cmd_w)
     alternating = num_cycles > 1
-    critic_state_noise = (0.03 if alternating else 0.0) if critic_state_noise is None else critic_state_noise
-    hpo_critic_target_ev = (0.75 if alternating else None) if hpo_critic_target_ev is None else hpo_critic_target_ev
-    hpo_wm_updates = (8 if alternating else 4) if hpo_wm_updates is None else hpo_wm_updates
-    hpo_wm_replay_ratio = (0.5 if alternating else 0.0) if hpo_wm_replay_ratio is None else hpo_wm_replay_ratio
+
+    critic_state_noise = default(critic_state_noise, 0.03 if alternating else 0.)
+    hpo_critic_target_ev = default(hpo_critic_target_ev, 0.75 if alternating else None)
+    hpo_wm_updates = default(hpo_wm_updates, 8 if alternating else 4)
+    hpo_wm_replay_ratio = default(hpo_wm_replay_ratio, 0.5 if alternating else 0.)
 
     dev = select_device(device)
-    torch.manual_seed(seed); np.random.seed(seed)
-    out_path = Path(out_dir); out_path.mkdir(parents = True, exist_ok = True)
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents = True, exist_ok = True)
 
     mj_model = build_microduck_model(ensure_microduck_mjcf())
     train_envs = MicroDuckEnvs(mj_model, num_envs = num_envs, horizon = horizon, seed = seed)
@@ -653,7 +737,7 @@ def train(
         state_normalizer = world_model.state_normalizer,
         state_noise_scale = critic_state_noise,
     ).to(dev)
-    reward_fn = MicroDuckReward().to(dev)
+    reward_fn = MicroDuckReward(command = (cmd_x, cmd_w)).to(dev)
 
     supermimic = SuperMimic(
         actor = actor, world_model = world_model, critic = critic,
@@ -668,7 +752,14 @@ def train(
 
     history, total_steps, t0 = [], 0, time.perf_counter()
     ckpt_path = out_path / 'supermimic_microduck_actor.pt'
-    policy_config = dict(obs_window = obs_window, action_window = action_window, dim_proprio = DIM_PROPRIO, dim_action = NUM_JOINTS)
+    policy_config = dict(
+        obs_window = obs_window,
+        action_window = action_window,
+        dim_proprio = DIM_PROPRIO,
+        dim_action = NUM_JOINTS,
+        cmd_x = cmd_x,
+        cmd_w = cmd_w
+    )
     critic_loaded = False
 
     def load_ckpt(path: Path | str, *, load_history = False):
@@ -694,11 +785,13 @@ def train(
         print(f'[MicroDuck] resumed from {resume_from} (critic_loaded={critic_loaded}, env_steps={total_steps})', flush = True)
 
     def gait_score(ev: dict) -> float:
-        return max(0., ev['ev_x']) + 0.30 * ev['ev_survival'] + 0.35 * min(1., ev['ev_clear_mm'] / 15.) * min(1., ev['ev_swing_ms'] / 160.) + 0.20 * ev['ev_flat']
+        progress = ev.get('ev_progress', (reward_fn.dir_sign or 1.) * ev['ev_x'])
+        clear_term = min(1., ev['ev_clear_mm'] / 15.) * min(1., ev['ev_swing_ms'] / 160.)
+        return max(0., progress) + 0.30 * ev['ev_survival'] + 0.35 * clear_term + 0.20 * ev['ev_flat']
 
     def format_gait(ev: dict) -> str:
         return (
-            f'ret {ev["ev_return"]:6.1f} | x {ev["ev_x"]:+.2f}m | v {ev["ev_speed"]:.3f} | '
+            f'ret {ev["ev_return"]:6.1f} | x {ev["ev_x"]:+.2f}m | v {ev["ev_speed"]:+.3f} | '
             f'surv {ev["ev_survival"]*100:4.0f}% | steps {ev["ev_steps"]:4.1f} '
             f'(L{ev["ev_left_steps"]:.0f}/R{ev["ev_right_steps"]:.0f}) | '
             f'swing {ev["ev_swing_ms"]:4.0f}ms | clr {ev["ev_clear_mm"]:4.1f}mm | '
@@ -1124,7 +1217,7 @@ def train(
         save_ckpt(po_ckpt_path, actor, extra = dict(action_log_std = po.action_log_std.detach().cpu(), final = po_final, supermimic_final = sm_final))
 
     final = po_final if exists(po_final) else sm_final
-    save_convergence_plot(history, out_path / 'convergence.png', method_label = method_tag)
+    save_convergence_plot(history, out_path / 'convergence.png', method_label = method_tag, cmd_x = cmd_x)
     metrics_payload = dict(history = history, supermimic_final = sm_final, po_final = po_final, final = final, total_s = round(time.perf_counter() - t0, 1))
     (out_path / 'metrics.json').write_text(json.dumps(metrics_payload, indent = 2))
     print(f'[FINAL] supermimic_ret={sm_final["ev_return"]:.1f} -> final_ret={final["ev_return"]:.1f} | supermimic_x={sm_final["ev_x"]:.2f}m -> final_x={final["ev_x"]:.2f}m | total_time={time.perf_counter()-t0:.1f}s', flush = True)
