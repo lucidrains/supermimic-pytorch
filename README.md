@@ -205,6 +205,16 @@ $ uv run train_asimov.py
 
 <img src="./assets/asimov/asimov_convergence.png" width="700px"></img>
 
+Asimov-1 full-ROM squats - trains a deployable proprioceptive actor from scratch with SuperMimic WM-BPTT + 4-channel heel/toe lift-off anticipation to perform continuous complete squats across the full mechanical range of motion with bottom and straight-leg lockout holds (`12` complete reps in 8s, `0°–89°` knee, `92°` hip, `21.3 cm` vertical travel, `100%` survival, `99.9%` flat soles):
+
+```bash
+$ uv run train_asimov_squat.py
+```
+
+<a href="./assets/asimov/asimov_squat.mp4"><img src="./assets/asimov/asimov_squat.webp" width="500px"></img></a>
+
+<img src="./assets/asimov/asimov_squat_convergence.png" width="700px"></img>
+
 ### Wonik Allegro
 
 [Wonik Allegro](https://github.com/google-deepmind/mujoco_menagerie/tree/main/wonik_allegro) 6-DoF SE(3) in-hand rotation from scratch - co-trains PPO + PCGrad(WM-BPTT), then polishes with pure PPO (`cube`: `ret 152.7` / `+3.87` mean revs at `100%` survival vs `+1.20` for pure PPO in `1.4M` steps). Pass `--distill-vision` to distill into a 3-camera `48x48` [VisionSimba](https://pypi.org/project/x-mlps-pytorch/) student via [DaggerDistiller](https://pypi.org/project/x-ppo/) (`+3.87` revs, `100%` survival in `107k` steps), or `--shape` for additional polyhedra (`icosahedron` `+5.31`, `tri_prism` `+2.86`, `tetrahedron` `+2.29`, all `100%` survival):
