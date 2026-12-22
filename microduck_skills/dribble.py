@@ -39,6 +39,9 @@ class CourtDribbleTask(CourtTask):
     horizon = 160
     eval_horizon = 160
     cmd_mask = (1., 1., 0., 0.)
+    push_scale = 0.95
+    adv_push_prob = 0.65
+    ball_perturb_scale = 0.65
 
     render_grid = (
         (0, 'FRONT TRAFFIC'),
@@ -98,6 +101,7 @@ class CourtDribbleTask(CourtTask):
             env_idx = env_idx, eval_mode = eval_mode, avoid_xy = ((bx, by),), corridor_xy = ahead
         )
         self._push.reset(data, rng, env_idx = env_idx, eval_mode = eval_mode)
+        self._ball_perturb.reset(env_idx = env_idx)
 
         rel = rotate_heading(np.array([bx - tx, by - ty, 0.]), yaw0)
         self._data_to_env[id(data)] = env_idx

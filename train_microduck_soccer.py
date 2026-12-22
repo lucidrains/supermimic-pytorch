@@ -270,6 +270,9 @@ def yaw_from_quat(q: np.ndarray) -> float:
 def rotate_2d(x: float, y: float, cos_a: float, sin_a: float) -> tuple[float, float]:
     return cos_a * x - sin_a * y, sin_a * x + cos_a * y
 
+def wrap_angle(a: float) -> float:
+    return ((a + math.pi) % (2. * math.pi)) - math.pi
+
 def trunk_upright(data: mujoco.MjData, body_id: int) -> float:
     rot = rearrange(data.xmat[body_id], '(i j) -> i j', i = 3, j = 3)
     return float(np.clip(rot[2, 2], 0., 1.))
@@ -831,6 +834,8 @@ def step_physics(
     low_act: np.ndarray,
     push_xy: np.ndarray | None = None,
     *,
+    push_ang: np.ndarray | None = None,
+    ball_push_xy: np.ndarray | None = None,
     ctrl_override: np.ndarray | None = None
 ):
     for di, sl in enumerate(ah.ducks):
@@ -840,8 +845,12 @@ def step_physics(
             data.ctrl[sl.ctrl_adr : sl.ctrl_adr + NUM_JOINTS] = np.clip(
                 STAND_CTRL + ACTION_SCALE * low_act[di], sl.jnt_lo, sl.jnt_hi
             )
-        if exists(push_xy) and (push_xy[di, 0] != 0. or push_xy[di, 1] != 0.):
+        if exists(push_xy):
             data.qvel[sl.qvel_adr : sl.qvel_adr + 2] += push_xy[di]
+        if exists(push_ang):
+            data.qvel[sl.qvel_adr + 3 : sl.qvel_adr + 5] += push_ang[di]
+    if exists(ball_push_xy):
+        data.qvel[ah.ball_qvel_adr : ah.ball_qvel_adr + 2] += ball_push_xy
 
     kicks = np.zeros(NUM_DUCKS, dtype = np.float32)
     walls = np.zeros(NUM_DUCKS, dtype = np.float32)
@@ -1615,7 +1624,9 @@ def onboard_skill_mask(obs: Tensor) -> Tensor:
 
     mask = torch.ones((*obs.shape[:-1], NUM_SKILLS), device = obs.device, dtype = torch.bool)
     mask[..., SKILL_STANDUP] = (up < 0.88) | ((prev_st > 0.5) & ((up < 0.92) | (gyro > 0.45)))
-    mask[..., SKILL_KICK] = (up >= 0.78) & (b_vis >= 0.40) & ((b_dist <= 0.28) | (in_kick >= 0.30))
+    mask[..., SKILL_KICK] = (up >= 0.78) & (b_vis >= 0.38) & ((b_dist <= 0.36) | (in_kick >= 0.28))
+    mask[..., SKILL_DRIBBLE] = (b_vis >= 0.35) & (b_dist <= 0.60)
+    mask[..., SKILL_ORBIT] = (b_vis >= 0.35) & (b_dist <= 0.65)
     mask[..., SKILL_SPIN] = b_vis < 0.40
     mask[..., SKILL_LOOK_BALL] = (up >= 0.80) & (b_vis < 0.40)
     return mask
@@ -2061,7 +2072,7 @@ class SoccerEnv:
                                         arr[start], arr[start + 1] = rotate_2d(float(arr[start]), float(arr[start + 1]), ct, st_s)
 
                                 sk_d = int(prev_sk[ai, di])
-                                if sk_d in (SKILL_CHASE, SKILL_ORBIT):
+                                if sk_d in (SKILL_CHASE, SKILL_DRIBBLE, SKILL_ORBIT):
                                     bxm, bym = float(vis_mem[ai, di, 0]) * 1.5, float(vis_mem[ai, di, 1]) * 1.5
                                     pf = float(cues_body[ai, di, 0] > 0.38 or vis_mem[ai, di, 2] > 0.16)
                                     if sk_d == SKILL_CHASE:
@@ -2069,6 +2080,11 @@ class SoccerEnv:
                                             float(np.clip((bxm + chase_off[ai, di, 0]) / CHASE_POS_SCALE, -1., 1.)) * pf,
                                             float(np.clip((bym + chase_off[ai, di, 1]) / CHASE_POS_SCALE, -1., 1.)) * pf,
                                             pf
+                                        ]
+                                    elif sk_d == SKILL_DRIBBLE:
+                                        prev_cmd[ai, di, :2] = [
+                                            float(np.clip(bxm / DRIBBLE_DX_SCALE + 0.18 * prev_st[ai, di, 0], 0.22, 0.90)),
+                                            float(np.clip(bym / DRIBBLE_DY_SCALE + 0.28 * prev_st[ai, di, 1], -0.80, 0.80))
                                         ]
                                     else:
                                         prev_cmd[ai, di, :2] = [
@@ -2404,6 +2420,142 @@ def _skill_fwd_cached(skill: SkillActor, trunk_in: Tensor, s_emb: Tensor) -> Ten
     hid = skill._run_hidden(trunk_in, skill.sensor_to_hid(s_emb))
     return (skill.net.layers[-1](hid) + skill.sensor_to_act(s_emb)).tanh()
 
+HARDENABLE_SKILLS = ('chase_ball', 'dribble', 'kick', 'orbit_ball')
+
+# Per-skill (push_scale, ball_perturb_scale) multipliers calibrated to preserve speed & strike power
+SKILL_HARDEN_PERTURB: dict[str, tuple[float, float]] = dict(
+    dribble = (1.00, 1.00),
+    orbit_ball = (0.95, 0.60),
+    chase_ball = (0.46, 0.50),
+    kick = (0.65, 0.70)
+)
+
+# (approach_w, approach_clip, progress_w, touch_base, touch_vel_w, vel_clip, own_goal, opp_goal)
+BALL_REWARD_SPEC: dict[str, tuple] = dict(
+    chase_ball = (2.8, (-0.45, 0.55), 1.5, 0.35, 0.40, (-0.5, 1.8), 4.,  0.0),
+    dribble    = (1.6, (-0.35, 0.45), 5.5, 0.30, 0.65, (-0.6, 2.0), 7., -2.5),
+    kick       = (1.2, (-0.30, 0.40), 6.5, 0.55, 1.10, (-0.4, 2.5), 8., -2.0)
+)
+
+class PhysicsDR:
+    """Per-episode log-uniform MuJoCo friction, mass/inertia, and servo-gain randomization."""
+
+    def __init__(self, model: mujoco.MjModel, scale: float = 0.):
+        self.scale = float(max(0., scale))
+        self.base = (
+            model.geom_friction.copy(),
+            model.body_mass.copy(),
+            model.body_inertia.copy(),
+            model.actuator_gainprm[:, 0].copy()
+        ) if self.scale > 0. else None
+
+    def apply(self, model: mujoco.MjModel, data: mujoco.MjData, rng: np.random.Generator):
+        if not exists(self.base):
+            return
+        fric, mass, inertia, gain = self.base
+        f_sc, m_sc, kp_sc = np.exp(rng.uniform(-1., 1., 3) * (1.6 * self.scale, self.scale, self.scale))
+        model.geom_friction[:] = fric * f_sc
+        model.body_mass[1:] = mass[1:] * m_sc
+        model.body_inertia[1:] = inertia[1:] * m_sc
+        model.actuator_gainprm[:, 0] = gain * kp_sc
+        model.actuator_biasprm[:, 1] = -model.actuator_gainprm[:, 0]
+        mujoco.mj_setConst(model, data)
+
+def _shove_vec(az: float, vm: float, wm: float) -> tuple[list[float], list[float]]:
+    ca, sa = math.cos(az), math.sin(az)
+    return [vm * ca, vm * sa], [-wm * sa, wm * ca]
+
+def adversarial_duck_azimuth(
+    data: mujoco.MjData,
+    sl: DuckSlot,
+    rng: np.random.Generator,
+    critic_ang_grad: np.ndarray | None = None
+) -> float:
+    """Target a MicroDuck's live tipping mode from trunk lean, critic roll/pitch sensitivity, or velocity."""
+    lean = rearrange(data.xmat[sl.trunk_body], '(i j) -> i j', i = 3, j = 3)[:2, 2]
+    if np.linalg.norm(lean) > 0.05:
+        return math.atan2(lean[1], lean[0]) + float(rng.uniform(-0.26, 0.26))
+
+    if exists(critic_ang_grad) and np.linalg.norm(critic_ang_grad) > 1e-6:
+        yaw = yaw_from_quat(data.qpos[sl.qpos_adr + 3 : sl.qpos_adr + 7])
+        fx_w, fy_w = rotate_2d(-float(critic_ang_grad[1]), float(critic_ang_grad[0]), math.cos(yaw), math.sin(yaw))
+        if math.hypot(fx_w, fy_w) > 1e-6:
+            return math.atan2(fy_w, fx_w) + float(rng.uniform(-0.28, 0.28))
+
+    vel = data.qvel[sl.qvel_adr : sl.qvel_adr + 2]
+    if np.linalg.norm(vel) > 0.12:
+        side = 1. if rng.random() < 0.5 else -1.
+        return math.atan2(vel[1], vel[0]) + side * (0.5 * math.pi) + float(rng.uniform(-0.30, 0.30))
+
+    return float(rng.uniform(-math.pi, math.pi))
+
+def _sample_arena_pushes(
+    datas: list[mujoco.MjData],
+    ah: ArenaHandles,
+    critic: Module,
+    crt_in: Tensor,
+    rng: np.random.Generator,
+    *,
+    push_prob: float,
+    push_mag: float,
+    adv_push_prob: float,
+    adv_ramp: float,
+    use_critic: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    n = len(datas)
+    pushes = np.zeros((n, 2, 2), dtype = np.float32)
+    pushes_ang = np.zeros((n, 2, 2), dtype = np.float32)
+
+    pm = rng.random((n, 2)) < push_prob
+    if not pm.any():
+        return pushes, pushes_ang
+
+    crt_ang_g = None
+    if adv_push_prob > 0. and use_critic:
+        with torch.enable_grad():
+            c_var = crt_in.detach().clone().requires_grad_(True)
+            g_c, = torch.autograd.grad(critic(c_var).sum(), c_var)
+            crt_ang_g = rearrange(g_c.detach().numpy()[:, 3:5], '(n d) c -> n d c', n = n, d = 2)
+
+    for ai, di in np.argwhere(pm):
+        if adv_push_prob > 0. and rng.random() < adv_push_prob:
+            cg = crt_ang_g[ai, di] if exists(crt_ang_g) else None
+            az = adversarial_duck_azimuth(datas[ai], ah.ducks[di], rng, cg)
+            vm = float(rng.uniform(0.55, 1.)) * push_mag * adv_ramp
+            wm = float(rng.uniform(0.55, 1.)) * 1.45 * adv_ramp
+            pushes[ai, di], pushes_ang[ai, di] = _shove_vec(az, vm, wm)
+        else:
+            pushes[ai, di] = rng.uniform(-0.18, 0.18, size = 2) * adv_ramp
+
+    return pushes, pushes_ang
+
+def _sample_ball_pokes(
+    datas: list[mujoco.MjData],
+    ah: ArenaHandles,
+    ball_cd: np.ndarray,
+    rng: np.random.Generator,
+    scale: float
+) -> np.ndarray:
+    ball_pushes = np.zeros((len(datas), 2), dtype = np.float32)
+    if scale <= 0.:
+        return ball_pushes
+
+    ball_cd[:] = np.maximum(0, ball_cd - 1)
+    for ai in np.flatnonzero(ball_cd <= 0):
+        d = datas[ai]
+        bxy = d.qpos[ah.ball_qpos_adr : ah.ball_qpos_adr + 2]
+        diffs = [bxy - d.xpos[sl.trunk_body, :2] for sl in ah.ducks]
+        dists = [float(np.linalg.norm(v)) for v in diffs]
+        if min(dists) < 0.28 and rng.random() < 0.045:
+            diff = diffs[int(np.argmin(dists))]
+            side = 1. if rng.random() < 0.5 else -1.
+            az = math.atan2(diff[1], diff[0]) + side * float(rng.uniform(0.85, 2.15))
+            v = float(rng.uniform(0.14, 0.30)) * scale
+            ball_pushes[ai] = [v * math.cos(az), v * math.sin(az)]
+            ball_cd[ai] = int(rng.integers(32, 68))
+
+    return ball_pushes
+
 def harden_skill(
     task_name: str,
     *,
@@ -2416,11 +2568,15 @@ def harden_skill(
     batch_size: int = 512,
     lr_actor: float = 1.6e-4,
     lr_critic: float = 8e-4,
-    push_prob: float = 0.008,
+    push_prob: float = 0.012,
+    push_mag: float = 0.24,
+    adv_push_prob: float = 0.65,
+    ball_perturb: float = 0.50,
+    phys_dr: float = 0.12,
     seed: int = 42
 ):
-    """Fine-tune `chase_ball` or `dribble` at 50 Hz inside the exact 1v1 court with `x_ppo.hpo_actor_loss`."""
-    assert task_name in ('chase_ball', 'dribble')
+    """Fine-tune a soccer skill at 50 Hz in the 1v1 court with adversarial pushes, ball pokes, and dynamics DR."""
+    assert task_name in HARDENABLE_SKILLS, f'task_name must be one of {HARDENABLE_SKILLS}, got {task_name!r}'
     t0 = time.perf_counter()
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
@@ -2445,72 +2601,95 @@ def harden_skill(
     opt_c = AdamW(critic.parameters(), lr = lr_critic, eps = 1e-5, weight_decay = 1e-4)
 
     model = compile_soccer_model()
+    dr = PhysicsDR(model, phys_dr)
+    train_models = [compile_soccer_model() for _ in range(num_arenas)] if dr.scale > 0. else [model] * num_arenas
     ah = ArenaHandles(model)
-    datas = [mujoco.MjData(model) for _ in range(num_arenas)]
-    vbufs = [np.zeros(6, dtype = np.float64) for _ in range(num_arenas)]
-    rig = SoccerStereoRig(model, ah, num_arenas)
-    pool = ThreadPoolExecutor(max_workers = min(8, num_arenas))
+    datas = [mujoco.MjData(m) for m in train_models]
+    eval_datas = [mujoco.MjData(model) for _ in range(8)]
+    vbufs = [np.zeros(6, dtype = np.float64) for _ in range(max(8, num_arenas))]
+    rig = SoccerStereoRig(model, ah, max(8, num_arenas))
+    pool = ThreadPoolExecutor(max_workers = min(8, max(8, num_arenas)))
     N = num_arenas * NUM_DUCKS
+    orbit_dirs = np.ones((max(8, num_arenas), 2), dtype = np.float32)
+    orbit_prev_phi = np.zeros((max(8, num_arenas), 2), dtype = np.float64)
 
-    def reset_drill(d: mujoco.MjData, r_g: np.random.Generator):
-        mujoco.mj_resetData(model, d)
+    def _pose_facing(px: float, py: float, tx: float, ty: float, r_g: np.random.Generator, yaw_jit: float, rp_jit: float = 0.05):
+        yaw = math.atan2(ty - py, tx - px) + float(r_g.uniform(-yaw_jit, yaw_jit))
+        return (px, py, yaw, float(r_g.uniform(-rp_jit, rp_jit)), float(r_g.uniform(-rp_jit, rp_jit)), STAND_QPOS[2])
+
+    def reset_drill(d: mujoco.MjData, r_g: np.random.Generator, *, m_use: mujoco.MjModel = model, ai: int = 0, is_eval: bool = False):
+        if not is_eval:
+            dr.apply(m_use, d, r_g)
+        mujoco.mj_resetData(m_use, d)
         d.qvel[:] = 0.
-        bx, by = float(r_g.uniform(-0.48, 0.48)), float(r_g.uniform(-0.45, 0.45))
         xl, yl = PITCH_HALF_X - 0.18, PITCH_HALF_Y - 0.18
-        p0x = p0y = p1x = p1y = 0.
 
+        if task_name == 'kick':
+            bx, by = float(r_g.uniform(-0.30, 0.35)), float(r_g.uniform(-0.35, 0.35))
+            p0 = (float(np.clip(bx - r_g.uniform(0.11, 0.22), -xl, xl)), float(np.clip(by - r_g.uniform(-0.07, 0.07), -yl, yl)))
+            p1 = (float(np.clip(bx + r_g.uniform(0.16, 0.32), -xl, xl)), float(np.clip(by + r_g.uniform(-0.18, 0.18), -yl, yl)))
+            poses = [_pose_facing(*p0, bx, by, r_g, 0.18), _pose_facing(*p1, bx, by, r_g, 0.25)]
+            bvel = (0., 0.) if is_eval else tuple(float(x) for x in r_g.uniform(-0.12, 0.12, 2))
+            _set_ducks_and_ball(m_use, d, ah, r_g, poses, bx, by, bvel = bvel)
+            if not is_eval:
+                for sl in ah.ducks:
+                    yaw = yaw_from_quat(d.qpos[sl.qpos_adr + 3 : sl.qpos_adr + 7])
+                    d.qvel[sl.qvel_adr : sl.qvel_adr + 2] += float(r_g.uniform(0., 0.22)) * np.array([math.cos(yaw), math.sin(yaw)])
+            return
+
+        if task_name == 'orbit_ball':
+            bx, by = float(r_g.uniform(-0.34, 0.34)), float(r_g.uniform(-0.26, 0.26))
+            ang = float(r_g.uniform(-math.pi, math.pi))
+            r0, r1 = float(r_g.uniform(0.24, 0.36)), float(r_g.uniform(0.28, 0.42))
+            p0 = (float(np.clip(bx + r0 * math.cos(ang), -xl, xl)), float(np.clip(by + r0 * math.sin(ang), -yl, yl)))
+            p1 = (float(np.clip(bx - r1 * math.cos(ang), -xl, xl)), float(np.clip(by - r1 * math.sin(ang), -yl, yl)))
+            poses = [_pose_facing(*p0, bx, by, r_g, 0.35), _pose_facing(*p1, bx, by, r_g, 0.35)]
+            _set_ducks_and_ball(m_use, d, ah, r_g, poses, bx, by, bvel = (0., 0.))
+            orbit_dirs[ai] = [1. if r_g.random() < 0.5 else -1. for _ in range(2)]
+            for di, sl in enumerate(ah.ducks):
+                orbit_prev_phi[ai, di] = math.atan2(float(d.xpos[sl.trunk_body, 1]) - by, float(d.xpos[sl.trunk_body, 0]) - bx)
+            return
+
+        bx, by = float(r_g.uniform(-0.48, 0.48)), float(r_g.uniform(-0.45, 0.45))
+        p0x = p0y = p1x = p1y = 0.
         for _ in range(12):
             p0x, p0y = float(r_g.uniform(-xl, xl)), float(r_g.uniform(-yl, yl))
             p1x, p1y = float(r_g.uniform(-xl, xl)), float(r_g.uniform(-yl, yl))
             if math.hypot(p0x - p1x, p0y - p1y) > 0.36 and math.hypot(p0x - bx, p0y - by) > 0.16 and math.hypot(p1x - bx, p1y - by) > 0.16:
                 break
 
-        poses = [
-            (
-                p0x, p0y,
-                math.atan2(by - p0y, bx - p0x) + float(r_g.uniform(-0.7, 0.7)),
-                float(r_g.uniform(-0.04, 0.04)), float(r_g.uniform(-0.04, 0.04)),
-                STAND_QPOS[2]
-            ),
-            (
-                p1x, p1y,
-                math.atan2(by - p1y, bx - p1x) + float(r_g.uniform(-0.7, 0.7)),
-                float(r_g.uniform(-0.04, 0.04)), float(r_g.uniform(-0.04, 0.04)),
-                STAND_QPOS[2]
-            )
-        ]
-        bvel = (float(r_g.uniform(-0.2, 0.2)), float(r_g.uniform(-0.2, 0.2)))
-        _set_ducks_and_ball(model, d, ah, r_g, poses, bx, by, bvel = bvel)
+        poses = [_pose_facing(p0x, p0y, bx, by, r_g, 0.7, 0.04), _pose_facing(p1x, p1y, bx, by, r_g, 0.7, 0.04)]
+        _set_ducks_and_ball(m_use, d, ah, r_g, poses, bx, by, bvel = tuple(float(x) for x in r_g.uniform(-0.2, 0.2, 2)))
 
-    def make_cmd(ai: int, use_strike: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
-        d = datas[ai]
+    def make_cmd(ai: int, d_list: list[mujoco.MjData] = datas, use_strike: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+        d = d_list[ai]
         bx, by = float(d.qpos[ah.ball_qpos_adr]), float(d.qpos[ah.ball_qpos_adr + 1])
         cmd = np.zeros((NUM_DUCKS, DIM_CMD), dtype = np.float32)
         tw = np.zeros((NUM_DUCKS, 2), dtype = np.float64)
 
         for di, sl in enumerate(ah.ducks):
-            if exists(use_strike) and task_name == 'chase_ball' and use_strike[di]:
-                tx_w, ty_w = strike_point(bx, by, sl.attack_sign, margin = 0.10)
-            else:
-                tx_w, ty_w = bx, by
+            tx_w, ty_w = strike_point(bx, by, sl.attack_sign, margin = 0.10) if (exists(use_strike) and task_name == 'chase_ball' and use_strike[di]) else (bx, by)
             tw[di] = [tx_w, ty_w]
 
             yaw = yaw_from_quat(d.qpos[sl.qpos_adr + 3 : sl.qpos_adr + 7])
-            px, py = float(d.xpos[sl.trunk_body, 0]), float(d.xpos[sl.trunk_body, 1])
-            txb, tyb = rotate_2d(tx_w - px, ty_w - py, math.cos(yaw), -math.sin(yaw))
+            txb, tyb = rotate_2d(tx_w - float(d.xpos[sl.trunk_body, 0]), ty_w - float(d.xpos[sl.trunk_body, 1]), math.cos(yaw), -math.sin(yaw))
 
             if task_name == 'chase_ball':
                 cmd[di, :3] = [float(np.clip(txb / CHASE_POS_SCALE, -1., 1.)), float(np.clip(tyb / CHASE_POS_SCALE, -1., 1.)), 1.]
-            else:
+            elif task_name == 'dribble':
                 cmd[di, :2] = [float(np.clip(txb / DRIBBLE_DX_SCALE, 0.22, 0.90)), float(np.clip(tyb / DRIBBLE_DY_SCALE, -0.80, 0.80))]
+            elif task_name == 'kick':
+                cmd[di, :2] = [float(np.clip(txb / KICK_DX_SCALE, 0.25, 1.)), float(np.clip(tyb / KICK_DY_SCALE, -1., 1.))]
+            else:
+                cmd[di, :3] = [float(np.clip(txb / ORBIT_POS_SCALE, -1., 1.)), float(np.clip(tyb / ORBIT_POS_SCALE, -1., 1.)), float(orbit_dirs[ai, di])]
 
         return cmd, tw
 
-    def eval_24s(n_eval: int = 8) -> dict:
+    def eval_24s(n_eval: int = 8, *, stress_push: bool = False) -> dict:
         skill.eval()
-        ergs = [np.random.default_rng(910_000 + i * 131 + 17) for i in range(n_eval)]
+        ergs = [np.random.default_rng((930_000 if stress_push else 910_000) + i * 131 + 17) for i in range(n_eval)]
         for ai in range(n_eval):
-            reset_drill(datas[ai], ergs[ai])
+            reset_drill(eval_datas[ai], ergs[ai], m_use = model, ai = ai, is_eval = True)
 
         p_h = np.zeros((n_eval, 2, SKILL_OBS_WIN, DIM_PROPRIO), dtype = np.float32)
         a_h = np.zeros((n_eval, 2, SKILL_ACT_WIN, NUM_JOINTS), dtype = np.float32)
@@ -2526,7 +2705,7 @@ def harden_skill(
         with torch.no_grad():
             for tick in range(1200):
                 for ai in range(n_eval):
-                    extract_proprio(model, datas[ai], ah, p_raw[ai], vbufs[ai])
+                    extract_proprio(model, eval_datas[ai], ah, p_raw[ai], vbufs[ai])
                     if not val[ai]:
                         p_h[ai] = p_raw[ai, :, None, :]
                         a_h[ai] = 0.
@@ -2536,7 +2715,7 @@ def harden_skill(
                         p_h[ai, :, -1] = p_raw[ai]
 
                 if tick % 5 == 0 or not sval.all():
-                    st = rig.render_all(datas[:n_eval])
+                    st = rig.render_all(eval_datas[:n_eval])
                     lr = rearrange(np.concatenate([st[:, :, 0], st[:, :, 1]], axis = -1), 'n d c h wp -> n d (c h wp)')
                     for ai in range(n_eval):
                         s_h[ai, :, 0] = lr[ai] if not sval[ai] else s_h[ai, :, 1]
@@ -2544,7 +2723,7 @@ def harden_skill(
                         sval[ai] = True
                     s_emb = skill.sensor_encoder(torch.from_numpy(rearrange(s_h, 'n d w f -> (n d) w f')))
 
-                cmds = np.stack([make_cmd(ai)[0] for ai in range(n_eval)])
+                cmds = np.stack([make_cmd(ai, eval_datas)[0] for ai in range(n_eval)])
                 tr_in = cat((
                     torch.from_numpy(rearrange(p_h * PROPRIO_INV_SCALE, 'n d w p -> (n d) (w p)')),
                     torch.from_numpy(rearrange(a_h, 'n d w j -> (n d) (w j)')),
@@ -2555,9 +2734,20 @@ def harden_skill(
                 a_h = np.roll(a_h, -1, axis = 2)
                 a_h[:, :, -1] = act
 
-                step_res = pool.map(lambda i: step_physics(model, datas[i], ah, act[i]), range(n_eval))
+                pushes_xy = np.zeros((n_eval, 2, 2), dtype = np.float32)
+                pushes_ang = np.zeros((n_eval, 2, 2), dtype = np.float32)
+                if stress_push and tick > 25 and tick % 55 == 0:
+                    for ai in range(n_eval):
+                        for di, sl in enumerate(ah.ducks):
+                            az = adversarial_duck_azimuth(eval_datas[ai], sl, ergs[ai])
+                            pushes_xy[ai, di], pushes_ang[ai, di] = _shove_vec(az, 0.24, 1.25)
+
+                step_res = pool.map(
+                    lambda i: step_physics(model, eval_datas[i], ah, act[i], pushes_xy[i], push_ang = pushes_ang[i]),
+                    range(n_eval)
+                )
                 for ai, (ka, wa, _da, ok) in enumerate(step_res):
-                    d = datas[ai]
+                    d = eval_datas[ai]
                     bx, by = float(d.qpos[ah.ball_qpos_adr]), float(d.qpos[ah.ball_qpos_adr + 1])
                     goal_a, goal_b, sc = goal_flags(bx, by, ok)
                     goals += int(goal_a or goal_b)
@@ -2573,7 +2763,7 @@ def harden_skill(
                             sc = True
 
                     if sc:
-                        reset_drill(d, ergs[ai])
+                        reset_drill(d, ergs[ai], m_use = model, ai = ai, is_eval = True)
                         val[ai] = sval[ai] = False
 
         den = n_eval * 2400.
@@ -2586,36 +2776,39 @@ def harden_skill(
             wall_pct = round(100. * wall_s / den, 2)
         )
 
-    def score_ev(e: dict) -> float:
-        return (
-            4. * e['up']
-            - 1.2 * e['falls']
-            + 3. * min(e['spd'], 0.40)
-            + 0.08 * min(e['touches'], 20.)
-            + 0.8 * e['gpm']
-            - 0.10 * e['wall_pct']
-        )
+    def score_ev(e: dict, e_str: dict | None = None) -> float:
+        is_scoring = task_name != 'orbit_ball'
+        off_w = (0.08 * min(e['touches'], 20.) + 1.2 * e['gpm']) if is_scoring else 0.
+        base = 4. * e['up'] - 1.2 * e['falls'] + 3. * min(e['spd'], 0.40) + off_w - 0.10 * e['wall_pct']
+        if exists(e_str):
+            str_off = (0.04 * min(e_str['touches'], 20.) + 0.8 * e_str['gpm']) if is_scoring else 0.
+            base += 0.40 * (4. * e_str['up'] - 1.0 * e_str['falls'] + 1.5 * min(e_str['spd'], 0.40) + str_off)
+        return base
 
     best_sd = copy.deepcopy(skill.state_dict())
 
     try:
-        e0 = eval_24s()
-        best_sc = score_ev(e0)
-        print(f'[HARDEN {task_name} Iter 0] {e0}', flush = True)
+        e0 = eval_24s(stress_push = False)
+        e0_str = eval_24s(stress_push = True)
+        best_sc = score_ev(e0, e0_str)
+        print(f'[HARDEN {task_name} Iter 0] nom={e0} | adv_stress={e0_str} | score={best_sc:.3f}', flush = True)
 
         p_canon_tmp = np.zeros((2, DIM_PRIV_CANON), dtype = np.float32)
         p_tact_tmp = np.zeros((2, DIM_PRIV_TACTICAL), dtype = np.float32)
         zeros_2 = np.zeros(2, dtype = np.float32)
+        ball_cd = np.zeros(num_arenas, dtype = np.int64)
 
         for it in range(1, iters + 1):
             frac = float(it - 1) / max(1., float(iters - 1))
             lr_now = lr_actor * (0.25 + 0.75 * 0.5 * (1. + math.cos(math.pi * frac)))
             for pg in opt_a.param_groups:
                 pg['lr'] = lr_now
+            adv_ramp = 0.55 + 0.45 * min(1., frac / 0.65)
 
             use_st = rng.random((num_arenas, 2)) < 0.50
             for ai in range(num_arenas):
-                reset_drill(datas[ai], rng)
+                reset_drill(datas[ai], rng, m_use = train_models[ai], ai = ai, is_eval = False)
+            ball_cd[:] = 15
 
             p_h = np.zeros((num_arenas, 2, SKILL_OBS_WIN, DIM_PROPRIO), dtype = np.float32)
             a_h = np.zeros((num_arenas, 2, SKILL_ACT_WIN, NUM_JOINTS), dtype = np.float32)
@@ -2659,7 +2852,9 @@ def harden_skill(
                 for t in range(ep_steps):
                     trem = float(ep_steps - t) / float(ep_steps)
                     for ai in range(num_arenas):
-                        extract_proprio(model, datas[ai], ah, p_raw[ai], vbufs[ai])
+                        if task_name == 'orbit_ball' and t > 0 and t % 120 == 0:
+                            orbit_dirs[ai] *= -1.
+                        extract_proprio(train_models[ai], datas[ai], ah, p_raw[ai], vbufs[ai])
                         if not val[ai]:
                             p_h[ai] = p_raw[ai, :, None, :]
                             a_h[ai] = 0.
@@ -2681,7 +2876,7 @@ def harden_skill(
                             sval[ai] = True
                         s_emb = skill.sensor_encoder(torch.from_numpy(rearrange(s_h, 'n d w f -> (n d) w f')))
 
-                    cmd_tw = [make_cmd(ai, use_st[ai]) for ai in range(num_arenas)]
+                    cmd_tw = [make_cmd(ai, datas, use_st[ai]) for ai in range(num_arenas)]
                     cmds = np.stack([x[0] for x in cmd_tw])
                     tw = np.stack([x[1] for x in cmd_tw])
 
@@ -2711,12 +2906,18 @@ def harden_skill(
                     a_h = np.roll(a_h, -1, axis = 2)
                     a_h[:, :, -1] = prev_a[:] = act_np
 
-                    pushes = np.zeros((num_arenas, 2, 2), dtype = np.float32)
-                    pm = rng.random((num_arenas, 2)) < push_prob
-                    if pm.any():
-                        pushes[pm] = rng.uniform(-0.18, 0.18, size = (int(pm.sum()), 2))
+                    pushes, pushes_ang = _sample_arena_pushes(
+                        datas, ah, critic, crt_in, rng,
+                        push_prob = push_prob, push_mag = push_mag, adv_push_prob = adv_push_prob,
+                        adv_ramp = adv_ramp, use_critic = it >= 3
+                    )
+                    ball_scale = (ball_perturb * adv_ramp) if task_name in BALL_REWARD_SPEC else 0.
+                    ball_pushes = _sample_ball_pokes(datas, ah, ball_cd, rng, ball_scale)
 
-                    step_res = pool.map(lambda i: step_physics(model, datas[i], ah, act_np[i], pushes[i]), range(num_arenas))
+                    step_res = pool.map(
+                        lambda i: step_physics(train_models[i], datas[i], ah, act_np[i], pushes[i], push_ang = pushes_ang[i], ball_push_xy = ball_pushes[i]),
+                        range(num_arenas)
+                    )
                     for ai, (ka, wa, da, ok) in enumerate(step_res):
                         d = datas[ai]
                         bx, by = float(d.qpos[ah.ball_qpos_adr]), float(d.qpos[ah.ball_qpos_adr + 1])
@@ -2748,19 +2949,26 @@ def harden_skill(
                             v2g = (bvx * tgx + bvy * tgy) / max(1e-5, math.hypot(tgx, tgy))
                             scored_own = (ga and di == 0) or (gb and di == 1)
 
-                            if task_name == 'chase_ball':
+                            if task_name in BALL_REWARD_SPEC:
+                                w_app, app_c, w_prog, t_base, t_vel, vel_c, r_own, r_opp = BALL_REWARD_SPEC[task_name]
                                 r_task = (
-                                    2.8 * float(np.clip(d_td / STEP_DT, -0.45, 0.55)) * STEP_DT
-                                    + 1.5 * sl.attack_sign * d_gd
-                                    + ((0.35 + 0.40 * float(np.clip(v2g, -0.5, 1.8))) if (ka[di] > 0 and not sc) else 0.)
-                                    + (4. if scored_own else 0.)
+                                    w_app * float(np.clip(d_td / STEP_DT, *app_c)) * STEP_DT
+                                    + w_prog * sl.attack_sign * d_gd
+                                    + ((t_base + t_vel * float(np.clip(v2g, *vel_c))) if (ka[di] > 0 and not sc) else 0.)
+                                    + (r_own if scored_own else (r_opp if (ga or gb) else 0.))
                                 )
                             else:
+                                px, py = float(d.xpos[sl.trunk_body, 0]), float(d.xpos[sl.trunk_body, 1])
+                                phi = math.atan2(py - by, px - bx)
+                                dphi = wrap_angle(phi - orbit_prev_phi[ai, di])
+                                orbit_prev_phi[ai, di] = phi
+                                yaw = yaw_from_quat(d.qpos[sl.qpos_adr + 3 : sl.qpos_adr + 7])
+                                bearing = wrap_angle(math.atan2(by - py, bx - px) - yaw)
+                                bdist = math.hypot(bx - px, by - py)
                                 r_task = (
-                                    1.6 * float(np.clip(d_td / STEP_DT, -0.35, 0.45)) * STEP_DT
-                                    + 5.5 * sl.attack_sign * d_gd
-                                    + ((0.30 + 0.65 * float(np.clip(v2g, -0.6, 2.0))) if (ka[di] > 0 and not sc) else 0.)
-                                    + (7. if scored_own else (-2.5 if (ga or gb) else 0.))
+                                    0.35 * math.exp(-(bearing ** 2) / 0.16)
+                                    + 0.30 * math.exp(-((bdist - 0.28) ** 2) / 0.025)
+                                    + 0.45 * math.tanh((dphi / STEP_DT * float(orbit_dirs[ai, di])) / 0.85)
                                 )
 
                             b_rew[ti, t] = float(r_alive + r_task)
@@ -2768,9 +2976,10 @@ def harden_skill(
                             b_trunc[ti, t] = bool((sc or t == ep_steps - 1) and not fell)
 
                         if sc or any_fell:
-                            reset_drill(d, rng)
+                            reset_drill(d, rng, m_use = train_models[ai], ai = ai, is_eval = False)
                             use_st[ai] = rng.random(2) < 0.50
                             val[ai] = sval[ai] = False
+                            ball_cd[ai] = 15
                             bx2, by2 = float(d.qpos[ah.ball_qpos_adr]), float(d.qpos[ah.ball_qpos_adr + 1])
                             prev_gd[ai] = goal_advantage(bx2, by2)
                             prev_td[ai] = [
@@ -2823,34 +3032,48 @@ def harden_skill(
                     opt_c.step()
 
             if it % 5 == 0 or it == iters:
-                ev = eval_24s()
-                sc = score_ev(ev)
+                ev = eval_24s(stress_push = False)
+                ev_str = eval_24s(stress_push = True)
+                sc = score_ev(ev, ev_str)
                 if sc > best_sc:
                     best_sc = sc
                     best_sd = copy.deepcopy(skill.state_dict())
-                print(f'[HARDEN {task_name} Iter {it:2d}/{iters}] {ev} | score={sc:.3f}', flush = True)
+                print(f'[HARDEN {task_name} Iter {it:2d}/{iters}] nom={ev} | adv_stress={ev_str} | score={sc:.3f}', flush = True)
 
         skill.load_state_dict(best_sd)
         skill.eval()
-        final_ev = eval_24s()
-        save_skill(dst_root / task_name, skill, base_init_hash = meta.get('base_init_hash'), metrics = final_ev)
-        print(f'[SAVED] {dst_root / task_name} ({(time.perf_counter() - t0) / 60.:.1f}m) | {final_ev}', flush = True)
+        final_ev = eval_24s(stress_push = False)
+        final_str = eval_24s(stress_push = True)
+        metrics_out = dict(**final_ev, adv_stress = final_str)
+        save_skill(dst_root / task_name, skill, base_init_hash = meta.get('base_init_hash'), metrics = metrics_out)
+        print(f'[SAVED] {dst_root / task_name} ({(time.perf_counter() - t0) / 60.:.1f}m) | nom={final_ev} | adv_stress={final_str}', flush = True)
     finally:
         pool.shutdown(wait = False)
 
 def harden_skills(
+    skills: str | tuple[str, ...] | list[str] = ('chase_ball', 'dribble', 'kick', 'orbit_ball'),
     iters: int = 25,
     num_arenas: int = 16,
     src_skills_root: str | Path | None = None,
-    dst_skills_root: str = str(HARDENED_SKILLS_DIR)
+    dst_skills_root: str = str(HARDENED_SKILLS_DIR),
+    push_mag: float = 0.24,
+    adv_push_prob: float = 0.65,
+    ball_perturb: float = 0.50,
+    phys_dr: float = 0.12
 ):
-    for idx, name in enumerate(('chase_ball', 'dribble')):
+    names = [s.strip() for s in skills.split(',') if s.strip()] if isinstance(skills, str) else list(skills)
+    for idx, name in enumerate(names):
+        push_s, ball_s = SKILL_HARDEN_PERTURB.get(name, (1., 1.))
         harden_skill(
             name,
             src_skills_root = src_skills_root,
             dst_skills_root = dst_skills_root,
             iters = iters,
             num_arenas = num_arenas,
+            push_mag = push_mag * push_s,
+            adv_push_prob = adv_push_prob,
+            ball_perturb = ball_perturb * ball_s,
+            phys_dr = phys_dr,
             seed = 42 + idx
         )
 

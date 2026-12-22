@@ -63,10 +63,10 @@ class CourtStandUpTask(StandUpTask):
         ('prone',  PITCH_HALF_X - 0.115, GOAL_HALF_Y - 0.04, 0.25,         (-0.12, -0.04), 0, True)
     )
 
-    def __init__(self, *, push_scale: float = 0.45):
+    def __init__(self, *, push_scale: float = 0.45, adv_push_prob: float = 0.50):
         super().__init__(use_empowerment = False)
         self._court = CourtManager(patrol_speed = 0.)
-        self._push = RandomPush(scale = push_scale)
+        self._push = RandomPush(scale = push_scale, adv_prob = adv_push_prob)
         self._push.progress = 0.25
         self._tumble = 0.35
         self._xy0: dict[int, np.ndarray] = {}
@@ -229,7 +229,7 @@ class CourtStandUpTask(StandUpTask):
             data.xfrc_applied[TRUNK_BODY, :] = 0.
             data.qfrc_applied[:] = 0.
             return
-        self._push.step(data, sim_step, rng, env_idx = env_idx, eval_mode = eval_mode, mult = 0.80)
+        self._push.step(data, sim_step, rng, env_idx = env_idx, eval_mode = eval_mode, mult = 0.80, model = model)
 
     def extract_task_state(self, model, data) -> np.ndarray:
         xy0 = self._xy0.get(self._data_to_env.get(id(data), 0), np.zeros(2, dtype = np.float64))

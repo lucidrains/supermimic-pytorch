@@ -40,7 +40,9 @@ class CourtChaseBallTask(CourtTask):
     horizon = 220
     eval_horizon = 220
     cmd_mask = (1., 1., 1., 0.)
-    push_scale = 0.72
+    push_scale = 0.80
+    adv_push_prob = 0.60
+    ball_perturb_scale = 0.55
     patrol_speed = 0.12
 
     render_grid = (
@@ -104,6 +106,7 @@ class CourtChaseBallTask(CourtTask):
             env_idx = env_idx, eval_mode = eval_mode, avoid_xy = (ball_xy,), corridor_xy = ball_xy
         )
         self._push.reset(data, rng, env_idx = env_idx, eval_mode = eval_mode)
+        self._ball_perturb.reset(env_idx = env_idx)
 
         state = dict(
             present = delay == 0,

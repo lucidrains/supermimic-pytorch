@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
-from einops import einsum, reduce
+from einops import einsum, rearrange, reduce
 import mujoco
 import numpy as np
 import torch
@@ -57,6 +57,20 @@ EGO_OPPONENT = (0.95, 0.12, 0.55, 1.)
 
 def wrap_angle(angle: float) -> float:
     return ((angle + math.pi) % (2. * math.pi)) - math.pi
+
+def unit_vec(az: float) -> np.ndarray:
+    return np.array([math.cos(az), math.sin(az)], dtype = np.float64)
+
+def rand_sign(rng) -> float:
+    return 1. if rng.random() < 0.5 else -1.
+
+def _tip_xy(az: float, is_adv: bool, eval_mode: bool, rng) -> np.ndarray:
+    ca, sa = math.cos(az), math.sin(az)
+    if is_adv:
+        return np.array([-sa, ca]) * float(rng.uniform(0.55, 1.))
+    if eval_mode:
+        return np.array([0.55 * sa, -0.55 * ca])
+    return rng.uniform(-1., 1., size = 2)
 
 def add_soccer_court(
     spec: mujoco.MjSpec,
@@ -316,15 +330,60 @@ def foot_ball_contact(ids: SimpleNamespace, data: mujoco.MjData) -> float:
 # perturbations & court obstacle manager
 
 class RandomPush:
-    """Applies random lateral wrenches, body-check impulses, and joint micro-noise."""
+    """Applies lateral wrenches, body-check impulses, and joint micro-noise (with optional biomechanical targeting)."""
 
-    def __init__(self, scale: float = 1.):
+    def __init__(self, scale: float = 1., adv_prob: float = 0.):
         self.scale = float(scale)
+        self.adv_prob = float(np.clip(adv_prob, 0., 1.))
         self.progress = 0.40
         self._state: dict[int, dict] = {}
+        self._foot_geoms: tuple[int, int] | None = None
 
     def on_progress(self, frac: float):
         self.progress = 0.40 + 0.60 * float(np.clip(frac / 0.60, 0., 1.))
+
+    def _resolve_feet(self, model: mujoco.MjModel | None) -> tuple[int, int] | None:
+        if exists(self._foot_geoms) or not exists(model):
+            return self._foot_geoms
+        lf = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, 'left_foot_collision'))
+        rf = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, 'right_foot_collision'))
+        if lf >= 0 and rf >= 0:
+            self._foot_geoms = (lf, rf)
+        return self._foot_geoms
+
+    def _adversarial_azimuth(self, model: mujoco.MjModel | None, data: mujoco.MjData, rng) -> tuple[float, bool]:
+        lean = rearrange(data.xmat[TRUNK_BODY], '(i j) -> i j', i = 3, j = 3)[:2, 2]
+        if np.linalg.norm(lean) > 0.055:
+            return math.atan2(lean[1], lean[0]) + float(rng.uniform(-0.28, 0.28)), True
+
+        feet = self._resolve_feet(model)
+        if exists(feet):
+            pl, pr = data.geom_xpos[feet[0]], data.geom_xpos[feet[1]]
+            dz = float(pl[2] - pr[2])
+            if abs(dz) > 0.004:
+                diff = (pl - pr) if dz > 0. else (pr - pl)
+                if np.linalg.norm(diff[:2]) > 0.01:
+                    return math.atan2(diff[1], diff[0]) + float(rng.uniform(-0.32, 0.32)), True
+
+        vel = data.qvel[:2]
+        if np.linalg.norm(vel) > 0.12:
+            return math.atan2(vel[1], vel[0]) + rand_sign(rng) * (0.5 * math.pi) + float(rng.uniform(-0.30, 0.30)), True
+
+        return float(rng.uniform(-math.pi, math.pi)), False
+
+    def _sample_azimuth(
+        self,
+        model: mujoco.MjModel | None,
+        data: mujoco.MjData,
+        rng,
+        eval_az: float,
+        eval_mode: bool
+    ) -> tuple[float, bool]:
+        if eval_mode:
+            return eval_az, False
+        if self.adv_prob > 0. and rng.random() < self.adv_prob:
+            return self._adversarial_azimuth(model, data, rng)
+        return float(rng.uniform(-math.pi, math.pi)), False
 
     def reset(self, data: mujoco.MjData, rng, *, env_idx: int, eval_mode: bool = False):
         data.xfrc_applied[TRUNK_BODY, :] = 0.
@@ -345,7 +404,8 @@ class RandomPush:
         *,
         env_idx: int,
         eval_mode: bool = False,
-        mult: float = 1.
+        mult: float = 1.,
+        model: mujoco.MjModel | None = None
     ):
         if self.scale <= 0. or mult <= 0.:
             data.xfrc_applied[TRUNK_BODY, :] = 0.
@@ -365,15 +425,14 @@ class RandomPush:
                 data.xfrc_applied[TRUNK_BODY, :] = 0.
         elif sim_step >= state['next_force']:
             ev = state['num_events']
-            az = ((env_idx * 1.15 + ev * 2.1) % (2. * math.pi)) if eval_mode else float(rng.uniform(-math.pi, math.pi))
-            fm = (0.75 if eval_mode else float(rng.uniform(0.30, 1.))) * 1.65 * strength
+            az, is_adv = self._sample_azimuth(model, data, rng, (env_idx * 1.15 + ev * 2.1) % (2. * math.pi), eval_mode)
+            fm = (0.75 if eval_mode else float(rng.uniform(0.42 if is_adv else 0.30, 1.))) * 1.65 * strength
             fz = 0. if eval_mode else float(rng.uniform(-0.35, 0.35)) * strength
-            tx = (0.55 * math.sin(az) if eval_mode else float(rng.uniform(-1., 1.))) * 0.062 * strength
-            ty = (-0.55 * math.cos(az) if eval_mode else float(rng.uniform(-1., 1.))) * 0.062 * strength
+            tx, ty = _tip_xy(az, is_adv, eval_mode, rng) * (0.068 if is_adv else 0.062) * strength
             tz_sign = 1. if (env_idx + ev) % 2 == 0 else -1.
             tz = (0.45 * tz_sign if eval_mode else float(rng.uniform(-1., 1.))) * 0.055 * strength
 
-            state['wrench'] = np.array([fm * math.cos(az), fm * math.sin(az), fz, tx, ty, tz], dtype = np.float64)
+            state['wrench'] = np.array([*(fm * unit_vec(az)), fz, tx, ty, tz], dtype = np.float64)
             state['force_rem'] = 10 if eval_mode else int(rng.integers(6, 16))
             state['next_force'] = sim_step + (85 if eval_mode else state['force_rem'] + int(rng.integers(24, 65)))
             state['num_events'] += int(eval_mode)
@@ -383,13 +442,11 @@ class RandomPush:
 
         if state['force_rem'] == 0 and sim_step >= state['next_imp']:
             ev = state['num_events']
-            az = ((env_idx * 1.57 + 0.7 + ev * 1.9) % (2. * math.pi)) if eval_mode else float(rng.uniform(-math.pi, math.pi))
-            vm = (0.78 if eval_mode else float(rng.uniform(0.30, 1.))) * 0.34 * strength
+            az, is_adv = self._sample_azimuth(model, data, rng, (env_idx * 1.57 + 0.7 + ev * 1.9) % (2. * math.pi), eval_mode)
+            vm = (0.78 if eval_mode else float(rng.uniform(0.42 if is_adv else 0.30, 1.))) * 0.34 * strength
 
-            data.qvel[0] += vm * math.cos(az)
-            data.qvel[1] += vm * math.sin(az)
-            data.qvel[3] += (0.55 * math.sin(az) if eval_mode else float(rng.uniform(-1., 1.))) * 1.85 * strength
-            data.qvel[4] += (-0.55 * math.cos(az) if eval_mode else float(rng.uniform(-1., 1.))) * 1.85 * strength
+            data.qvel[:2] += vm * unit_vec(az)
+            data.qvel[3:5] += _tip_xy(az, is_adv, eval_mode, rng) * (1.95 if is_adv else 1.85) * strength
             if not eval_mode:
                 data.qvel[5] += float(rng.uniform(-1., 1.)) * 1.80 * strength
 
@@ -402,6 +459,50 @@ class RandomPush:
         else:
             data.qvel[6 : 6 + NUM_JOINTS] += rng.normal(0., 0.09 * strength, size = NUM_JOINTS)
             data.qfrc_applied[6 : 6 + NUM_JOINTS] = rng.normal(0., 0.024 * strength, size = NUM_JOINTS)
+
+class ContestedBallPerturb:
+    """Applies opponent ball pokes and 50/50 contact body-checks near the ball during training."""
+
+    def __init__(self, scale: float = 0.):
+        self.scale = float(scale)
+        self.progress = 0.35
+        self._cd: dict[int, int] = {}
+
+    def on_progress(self, frac: float):
+        self.progress = 0.35 + 0.65 * float(np.clip(frac / 0.65, 0., 1.))
+
+    def reset(self, *, env_idx: int):
+        self._cd[env_idx] = 18
+
+    def step(
+        self,
+        data: mujoco.MjData,
+        ids: SimpleNamespace,
+        sim_step: int,
+        rng,
+        *,
+        env_idx: int,
+        eval_mode: bool = False
+    ):
+        if eval_mode or self.scale <= 0. or sim_step < self._cd.get(env_idx, 0):
+            return
+
+        diff = data.qpos[ids.qpos_adr : ids.qpos_adr + 2] - data.xpos[TRUNK_BODY, :2]
+        dist = float(np.linalg.norm(diff))
+        if dist > 0.32 or abs(float(data.qpos[ids.qpos_adr])) > PITCH_HALF_X + 1.:
+            return
+
+        strength = self.scale * self.progress
+        if foot_ball_contact(ids, data) > 0.5 and rng.random() < 0.45:
+            az = yaw_from_quat(data.qpos[3:7]) + rand_sign(rng) * float(rng.uniform(0.95, 2.20))
+            u = unit_vec(az)
+            data.qvel[:2] += float(rng.uniform(0.11, 0.24)) * strength * u
+            data.qvel[3:5] += 1.15 * strength * np.array([-u[1], u[0]])
+            self._cd[env_idx] = sim_step + int(rng.integers(24, 52))
+        elif 0.08 < dist < 0.28 and rng.random() < 0.06:
+            poke_az = math.atan2(diff[1], diff[0]) + rand_sign(rng) * float(rng.uniform(0.85, 2.15))
+            data.qvel[ids.dof_adr : ids.dof_adr + 2] += float(rng.uniform(0.14, 0.34)) * strength * unit_vec(poke_az)
+            self._cd[env_idx] = sim_step + int(rng.integers(28, 60))
 
 class CourtManager:
     """Manages court spawns, patrolling opponent obstacles, wall-hug ball sampling, and contact queries."""
@@ -681,18 +782,32 @@ class CourtTask(Task):
     actor_lr = 2.2e-4
     init_noise = 0.14
     push_scale = 0.85
+    adv_push_prob = 0.55
+    ball_perturb_scale = 0.
     patrol_speed = 0.10
 
-    def __init__(self, *, push_scale: float | None = None, patrol_speed: float | None = None):
+    def __init__(
+        self,
+        *,
+        push_scale: float | None = None,
+        adv_push_prob: float | None = None,
+        ball_perturb_scale: float | None = None,
+        patrol_speed: float | None = None
+    ):
         self._ids: SimpleNamespace | None = None
         self._court = CourtManager(patrol_speed = default(patrol_speed, self.patrol_speed))
-        self._push = RandomPush(scale = default(push_scale, self.push_scale))
+        self._push = RandomPush(
+            scale = default(push_scale, self.push_scale),
+            adv_prob = default(adv_push_prob, self.adv_push_prob)
+        )
+        self._ball_perturb = ContestedBallPerturb(scale = default(ball_perturb_scale, self.ball_perturb_scale))
         self._env_state: dict[int, dict] = {}
         self._data_to_env: dict[int, int] = {}
         self._eval_stats: dict[int, dict] = {}
 
     def on_progress(self, frac: float):
         self._push.on_progress(frac)
+        self._ball_perturb.on_progress(frac)
 
     def build_spec(self, spec: mujoco.MjSpec):
         add_soccer_court(spec, num_opponents = NUM_COURT_OPPONENTS, include_ball = self.include_ball)
@@ -704,7 +819,9 @@ class CourtTask(Task):
 
     def step_sim(self, model, data, sim_step: int, rng, *, env_idx: int = 0, eval_mode: bool = False):
         self._court.step_opponents(model, data, env_idx = env_idx)
-        self._push.step(data, sim_step, rng, env_idx = env_idx, eval_mode = eval_mode)
+        self._push.step(data, sim_step, rng, env_idx = env_idx, eval_mode = eval_mode, model = model)
+        if self.include_ball and self._ball_perturb.scale > 0.:
+            self._ball_perturb.step(data, self.ball_ids(model), sim_step, rng, env_idx = env_idx, eval_mode = eval_mode)
 
     def extract_extra_contacts(self, model, data) -> np.ndarray:
         court = self._court.query(model, data)

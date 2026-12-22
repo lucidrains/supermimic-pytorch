@@ -43,6 +43,7 @@ import os
 os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')
 
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager, nullcontext
 import copy
 import importlib
 import importlib.util
@@ -1790,6 +1791,30 @@ def resolve_task(spec: str, registry: dict[str, type[Task]], **kwargs) -> Task:
 
 # unified vectorized environment, deploy runner & evaluator
 
+class PhysicsDR:
+    """Per-episode log-uniform MuJoCo friction, mass/inertia, and servo-gain randomization."""
+
+    def __init__(self, model: mujoco.MjModel, scale: float = 0.):
+        self.scale = float(max(0., scale))
+        self.base = (
+            model.geom_friction.copy(),
+            model.body_mass.copy(),
+            model.body_inertia.copy(),
+            model.actuator_gainprm[:, 0].copy()
+        ) if self.scale > 0. else None
+
+    def apply(self, model: mujoco.MjModel, data: mujoco.MjData, rng):
+        if not exists(self.base):
+            return
+        fric, mass, inertia, gain = self.base
+        f_sc, m_sc, kp_sc = np.exp(rng.uniform(-1., 1., 3) * (1.6 * self.scale, self.scale, self.scale))
+        model.geom_friction[:] = fric * f_sc
+        model.body_mass[1:] = mass[1:] * m_sc
+        model.body_inertia[1:] = inertia[1:] * m_sc
+        model.actuator_gainprm[:, 0] = gain * kp_sc
+        model.actuator_biasprm[:, 1] = -model.actuator_gainprm[:, 0]
+        mujoco.mj_setConst(model, data)
+
 class MicroDuckEnvs:
     """Vectorized MuJoCo environment for both low-level skills (bank=None) and commanders (bank=SkillBank)."""
 
@@ -1802,7 +1827,8 @@ class MicroDuckEnvs:
         num_envs: int = 16,
         seed: int = 0,
         eval_mode: bool = False,
-        cam_rig: SpiderEyesRig | None = None
+        cam_rig: SpiderEyesRig | None = None,
+        phys_dr: float = 0.
     ):
         assert not exists(bank) or bank.batch_size == num_envs
         self.model = model
@@ -1822,7 +1848,10 @@ class MicroDuckEnvs:
             for ch, (_, b) in enumerate(task.contact_bodies)
         }
 
-        self.datas = [mujoco.MjData(model) for _ in range(self.num_envs)]
+        self._phys_dr = PhysicsDR(model, 0. if eval_mode else phys_dr)
+        self.models = [task.compile_model() for _ in range(self.num_envs)] if self._phys_dr.scale > 0. else [model] * self.num_envs
+
+        self.datas = [mujoco.MjData(self.models[i]) for i in range(self.num_envs)]
         self.rngs = [np.random.default_rng(seed + i * 1009) for i in range(self.num_envs)]
         self.steps = np.zeros(self.num_envs, dtype = np.int64)
         self.sim_steps = np.zeros(self.num_envs, dtype = np.int64)
@@ -1876,11 +1905,12 @@ class MicroDuckEnvs:
         return out
 
     def reset_one(self, i: int):
-        d = self.datas[i]
-        mujoco.mj_resetData(self.model, d)
-        cmd = self.task.reset_env(self.model, d, self.rngs[i], env_idx = i, eval_mode = self.eval_mode)
+        m_i, d = self.models[i], self.datas[i]
+        self._phys_dr.apply(m_i, d, self.rngs[i])
+        mujoco.mj_resetData(m_i, d)
+        cmd = self.task.reset_env(m_i, d, self.rngs[i], env_idx = i, eval_mode = self.eval_mode)
         self.cmds[i] = np.asarray(cmd, dtype = np.float32)[:self.cmds.shape[1]]
-        mujoco.mj_forward(self.model, d)
+        mujoco.mj_forward(m_i, d)
         self.steps[i] = 0
         self.sim_steps[i] = 0
         self.contacts[i] = self._contacts(d)
@@ -1925,18 +1955,19 @@ class MicroDuckEnvs:
                 low_act = np.clip(np.asarray(actions, dtype = np.float32), -1., 1.)
 
             for i, d in enumerate(self.datas):
-                self.task.step_sim(self.model, d, int(self.sim_steps[i]), self.rngs[i], env_idx = i, eval_mode = self.eval_mode)
+                m_i = self.models[i]
+                self.task.step_sim(m_i, d, int(self.sim_steps[i]), self.rngs[i], env_idx = i, eval_mode = self.eval_mode)
                 self.task.apply_action(d, low_act[i], self.h, self.action_scale, env_idx = i)
                 for _ in range(N_SUBSTEPS):
-                    mujoco.mj_step(self.model, d, nstep = 1)
+                    mujoco.mj_step(m_i, d, nstep = 1)
                     if not exists(self.bank):
                         next_c[i] = np.maximum(next_c[i], self._contacts(d))
-                    if self.task.is_hit(self.model, d):
+                    if self.task.is_hit(m_i, d):
                         hit_any[i] = 1.
                 self.sim_steps[i] += 1
                 if not exists(self.bank):
                     self.cmds[i] = np.asarray(
-                        self.task.update_cmd(self.model, d, self.cmds[i], int(self.sim_steps[i]), self.rngs[i], env_idx = i, eval_mode = self.eval_mode),
+                        self.task.update_cmd(m_i, d, self.cmds[i], int(self.sim_steps[i]), self.rngs[i], env_idx = i, eval_mode = self.eval_mode),
                         dtype = np.float32
                     )[:self.cmds.shape[1]]
                 if not (np.isfinite(d.qpos).all() and np.isfinite(d.qvel).all()):
@@ -2306,6 +2337,108 @@ def _store_batch(buf, states, actions, next_states, terms, dones, sensors, *, co
         if dones[i]:
             buf.end_episode(i)
 
+@contextmanager
+def imagined_trunk_push(world_model: WorldModel, impulses: Tensor | None):
+    """Inject per-step physical trunk velocity impulses (ang_vel [3:6], lin_vel [34:37]) during imagined rollouts."""
+    if not exists(impulses):
+        yield
+        return
+
+    step = 0
+
+    def hook(_mod, _inp, out):
+        nonlocal step
+        t, step = step, step + 1
+        if t >= impulses.shape[1] or not hasattr(out, 'state'):
+            return out
+        delta = torch.zeros_like(out.state)
+        delta[:, 3:6] = impulses[:, t, :3]
+        delta[:, 34:37] = impulses[:, t, 3:]
+        return out._replace(state = out.state + delta)
+
+    handle = world_model.register_forward_hook(hook)
+    try:
+        yield
+    finally:
+        handle.remove()
+
+def apply_critic_adv_push(
+    critic: Critic,
+    states_t: Tensor,
+    envs: MicroDuckEnvs,
+    scale: float,
+    cooldown: np.ndarray,
+    *,
+    push_prob: float = 0.025
+):
+    """Apply critic-gradient (-dV/dv_trunk) trunk shoves to off-cooldown envs in real MuJoCo."""
+    if scale <= 0. or envs.eval_mode:
+        return
+
+    cooldown[:] = np.maximum(0, cooldown - 1)
+    ready = np.flatnonzero(cooldown <= 0)
+    if ready.size == 0:
+        return
+
+    with torch.enable_grad():
+        s_var = states_t.detach().clone().requires_grad_(True)
+        g_s, = torch.autograd.grad(critic(s_var).sum(), s_var)
+
+    g_w, g_v = g_s[:, 3:5].detach(), g_s[:, 34:36].detach()
+    w_norm, v_norm = g_w.norm(dim = -1), g_v.norm(dim = -1)
+    dv_dir = -F.normalize(g_v, dim = -1, eps = 1e-6).cpu().numpy()
+    dw_dir = -F.normalize(g_w, dim = -1, eps = 1e-6).cpu().numpy()
+
+    vuln = (v_norm + 0.30 * w_norm).cpu().numpy()
+    v_norm_np, w_norm_np = v_norm.cpu().numpy(), w_norm.cpu().numpy()
+    med_vuln = float(np.median(vuln))
+
+    for i in ready:
+        rng = envs.rngs[i]
+        p_fire = push_prob * (1.8 if vuln[i] >= med_vuln else 0.4)
+        if rng.random() >= p_fire or (v_norm_np[i] < 1e-6 and w_norm_np[i] < 1e-6):
+            continue
+
+        d = envs.datas[i]
+        yaw = yaw_from_quat(d.qpos[3:7])
+        cy, sy = math.cos(yaw), math.sin(yaw)
+        rot = np.array([[cy, -sy], [sy, cy]])
+
+        d.qvel[:2] += float(rng.uniform(0.45, 1.)) * 0.28 * scale * (rot @ dv_dir[i])
+        if w_norm_np[i] > 1e-6:
+            d.qvel[3:5] += float(rng.uniform(0.45, 1.)) * 1.35 * scale * (rot @ dw_dir[i])
+
+        cooldown[i] = int(rng.integers(38, 82))
+
+def _compute_adv_imag_push(
+    supermimic: SuperMimic,
+    cam: NeuralSpiderCam | None,
+    s0: Tensor,
+    past_obs: Tensor,
+    past_act: Tensor,
+    v0: Tensor,
+    imag_h: int,
+    scale: float,
+    dev: torch.device
+) -> Tensor | None:
+    wm = supermimic.world_model
+    norm = getattr(wm, 'state_normalizer', None)
+    if scale <= 0. or not exists(norm):
+        return None
+
+    s_std = norm.std.to(dev)
+    vel_std = rearrange(cat((s_std[3:6], s_std[34:37])), 'd -> 1 1 d')
+    probe = torch.zeros((s0.shape[0], imag_h, 6), device = dev, requires_grad = True)
+    cam_ctx = frozen(cam, eval = True) if exists(cam) else nullcontext()
+
+    with frozen(supermimic.actor, eval = True), cam_ctx:
+        with imagined_trunk_push(wm, probe):
+            ro = supermimic(s0, past_obs = past_obs, past_actions = past_act, num_rollout_timesteps = imag_h, update_normalizer = False, use_median_grad_clip = False)
+        adv_obj = supermimic.actor_loss(ro.rewards, pred_terminal = ro.terminals, final_state = ro.states[:, -1], baseline_value = v0, use_median_grad_clip = False)
+        g_imp, = torch.autograd.grad(adv_obj, probe)
+
+    return (scale * vel_std * F.normalize(g_imp, dim = -1, eps = 1e-6)).detach()
+
 def _bptt_step(
     supermimic: SuperMimic,
     cam: NeuralSpiderCam | None,
@@ -2320,13 +2453,17 @@ def _bptt_step(
     imag_h: int,
     mix: list,
     dev: torch.device,
-    ppo_ref: list[Tensor] | None = None
+    ppo_ref: list[Tensor] | None = None,
+    adv_imag_push: float = 0.
 ):
     s0, past_obs, past_act = _sample_seed(buf, batch_size, seed_h, act_w, n_extra, mix, exists(cam), dev)
-    with (frozen(cam, eval = True) if exists(cam) else torch.enable_grad()):
-        ro = supermimic(s0, past_obs = past_obs, past_actions = past_act, num_rollout_timesteps = imag_h, update_normalizer = False)
     with torch.no_grad(), frozen(supermimic.target_critic, eval = True):
         v0 = supermimic.target_critic(s0)
+
+    imp_adv = _compute_adv_imag_push(supermimic, cam, s0, past_obs, past_act, v0, imag_h, adv_imag_push, dev)
+    cam_ctx = frozen(cam, eval = True) if exists(cam) else nullcontext()
+    with cam_ctx, imagined_trunk_push(supermimic.world_model, imp_adv):
+        ro = supermimic(s0, past_obs = past_obs, past_actions = past_act, num_rollout_timesteps = imag_h, update_normalizer = False)
 
     loss = supermimic.actor_loss(ro.rewards, pred_terminal = ro.terminals, final_state = ro.states[:, -1], baseline_value = v0)
     opt.zero_grad(set_to_none = True)
@@ -2375,6 +2512,7 @@ def train_wm_bptt(
     emp: EmpowermentOracle | None = None,
     warmstart: bool = False,
     same_resume: bool = False,
+    adv_imag_push: float = 0.,
     iters: int = 260,
     eval_every: int = 65,
     eval_and_save,
@@ -2477,11 +2615,13 @@ def train_wm_bptt(
         if exists(contact_head):
             contact_head.train()
 
+        cur_adv_push = adv_imag_push if (adv_imag_push > 0. and (warmstart or frac >= 0.30)) else 0.
         for _ in range(task.policy_updates):
             ro = _bptt_step(
                 supermimic, cam, buf, actor_opt, params,
                 batch_size = batch_size, seed_h = seed_h, act_w = policy.action_window,
-                n_extra = n_extra, imag_h = task.imag_horizon, mix = mix, dev = device
+                n_extra = n_extra, imag_h = task.imag_horizon, mix = mix, dev = device,
+                adv_imag_push = cur_adv_push
             )
             actor_sched.step()
             ema_policy.update()
@@ -2590,6 +2730,8 @@ def train_ppo_cotrain(
     warmstart: bool = False,
     same_resume: bool = False,
     same_sensor_warmstart: bool = False,
+    adv_critic_push: float = 0.,
+    adv_imag_push: float = 0.,
     iters: int = 120,
     rollout_steps: int = 96,
     eval_every: int = 30,
@@ -2655,6 +2797,7 @@ def train_ppo_cotrain(
     h_cur = policy.init_hidden(N, device = device) if is_rec else None
     eps_cur = torch.zeros((N, dim_cont), device = device) if has_ar else None
     prev_dones = torch.ones(N, dtype = torch.bool)
+    adv_push_cd = np.full(N, 25, dtype = np.int64)
     total_steps, t0 = 0, time.perf_counter()
 
     for it in range(1, iters + 1):
@@ -2723,6 +2866,9 @@ def train_ppo_cotrain(
                     lp = reduce(dist.log_prob(a_t), 'b d -> b', 'sum')
 
                 v_t = critic(s_t).squeeze(-1)
+                if adv_critic_push > 0. and not is_cmd and it > max(critic_warmup + 2, 4):
+                    cur_adv_scale = adv_critic_push * (0.45 + 0.55 * min(1., it / max(1., 0.65 * iters)))
+                    apply_critic_adv_push(critic, s_t, envs, cur_adv_scale, adv_push_cd)
                 a_np = a_t.cpu().numpy()
                 ns, _, nc, _, terms, truncs = envs.step(a_t if is_cmd else a_np, commander = policy if is_cmd else None, auto_reset = True)
                 dones = terms | truncs
@@ -2925,7 +3071,8 @@ def train_ppo_cotrain(
                     _bptt_step(
                         supermimic, cam, buf, bptt_opt, params,
                         batch_size = 128 if is_cmd else 160, seed_h = seed_h, act_w = policy.action_window,
-                        n_extra = n_extra, imag_h = task.imag_horizon, mix = mix, dev = device, ppo_ref = ppo_ref
+                        n_extra = n_extra, imag_h = task.imag_horizon, mix = mix, dev = device, ppo_ref = ppo_ref,
+                        adv_imag_push = adv_imag_push if (adv_imag_push > 0. and (warmstart or frac >= 0.30)) else 0.
                     )
                 except ValueError:
                     break
@@ -2960,6 +3107,9 @@ def _run_training(
     cotrain_stop_frac: float = 0.65,
     bptt_updates: int = 2,
     freeze_tapped_sensor: bool = False,
+    adv_critic_push: float = 0.,
+    adv_imag_push: float = 0.,
+    phys_dr: float = 0.,
     eval_every: int = 65,
     save_video: bool = True,
     device: str | None = None
@@ -3018,7 +3168,7 @@ def _run_training(
         cam_rig = SpiderEyesRig(model, num_envs, {'ball_geom': BALL_RGBA})
     else:
         cam_rig = None
-    envs = MicroDuckEnvs(model, task, bank = bank, num_envs = num_envs, seed = seed, cam_rig = cam_rig)
+    envs = MicroDuckEnvs(model, task, bank = bank, num_envs = num_envs, seed = seed, cam_rig = cam_rig, phys_dr = phys_dr)
 
     if use_wm and is_cmd:
         wm = SkillMacroWorldModel(
@@ -3117,6 +3267,7 @@ def _run_training(
                 cam = cam, contact_head = contact_head, contact_aux_weight = contact_aux_weight,
                 contact_ch_slice = contact_ch_slice, contact_censored_windows = contact_censored_windows,
                 emp = emp, warmstart = exists(warmstart_from), same_resume = same_resume,
+                adv_imag_push = adv_imag_push,
                 iters = iters, eval_every = eval_every, eval_and_save = eval_and_save, device = dev
             )
         else:
@@ -3129,6 +3280,7 @@ def _run_training(
                 cotrain = (algo == 'cotrain'), cotrain_stop_frac = cotrain_stop_frac, bptt_updates = bptt_updates,
                 warmstart = exists(warmstart_from), same_resume = same_resume,
                 same_sensor_warmstart = same_sensor_ws if not is_cmd else False,
+                adv_critic_push = adv_critic_push, adv_imag_push = adv_imag_push,
                 iters = iters, rollout_steps = rollout_steps, eval_every = eval_every,
                 eval_and_save = eval_and_save, device = dev
             )
@@ -3162,6 +3314,9 @@ def train(
     warmstart_from: str | None = None,
     cotrain_stop_frac: float = 0.65,
     bptt_updates: int = 2,
+    adv_critic_push: float = 0.,
+    adv_imag_push: float = 0.,
+    phys_dr: float = 0.,
     eval_every: int = 65,
     save_video: bool = True,
     device: str | None = None,
@@ -3177,6 +3332,7 @@ def train(
         contact_censored_windows = contact_censored_windows,
         warmstart_from = warmstart_from,
         cotrain_stop_frac = cotrain_stop_frac, bptt_updates = bptt_updates,
+        adv_critic_push = adv_critic_push, adv_imag_push = adv_imag_push, phys_dr = phys_dr,
         eval_every = eval_every, save_video = save_video, device = device
     )
 

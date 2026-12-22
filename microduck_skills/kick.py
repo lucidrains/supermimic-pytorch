@@ -39,7 +39,9 @@ class CourtKickTask(CourtTask):
     horizon = 130
     eval_horizon = 130
     cmd_mask = (1., 1., 0., 0.)
-    push_scale = 0.45
+    push_scale = 0.65
+    adv_push_prob = 0.60
+    ball_perturb_scale = 0.55
 
     render_grid = (
         (0, 'NEAR-L'),
@@ -104,6 +106,7 @@ class CourtKickTask(CourtTask):
             env_idx = env_idx, eval_mode = eval_mode, avoid_xy = ((bx, by),), corridor_xy = ahead, min_clear = 0.28
         )
         self._push.reset(data, rng, env_idx = env_idx, eval_mode = eval_mode)
+        self._ball_perturb.reset(env_idx = env_idx)
 
         rel = rotate_heading(np.array([bx - tx, by - ty, 0.]), yaw0)
         self._data_to_env[id(data)] = env_idx
