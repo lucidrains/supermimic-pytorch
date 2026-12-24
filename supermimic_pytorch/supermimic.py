@@ -45,6 +45,7 @@ from assoc_scan import AssocScan
 from discrete_continuous_embed_readout import MultiCategorical
 
 from supermimic_pytorch.welford_normalizer import WelfordNormalizer, leaf_mask
+from supermimic_pytorch.popart import PopArt, get_popart
 
 # functions
 
@@ -787,7 +788,10 @@ class Critic(Module):
         activation = GELU(),
         normed_mlp = False,
         state_normalizer: WelfordNormalizer | bool | None = None,
-        state_noise_scale: float = 0.
+        state_noise_scale: float = 0.,
+        use_popart: bool = False,
+        popart_beta: float = 1e-2,
+        popart_kwargs: dict = dict()
     ):
         super().__init__()
         assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
@@ -796,14 +800,25 @@ class Critic(Module):
 
         self.dim_in = dim_state + dim_goal + dim_sim_context
         self.dim_hidden = last(dim_hiddens)
-        self.net = mlp_klass(self.dim_in, *dim_hiddens, 1, activation = activation)
         self.state_normalizer = resolve_normalizer(state_normalizer, data_shape = dim_state)
         self.state_noise_scale = float(state_noise_scale)
 
-        last_layer = self.net.layers[-1]
-        last_linear = last_layer[0] if normed_mlp else last_layer
-        torch.nn.init.zeros_(last_linear.bias)
-        torch.nn.init.orthogonal_(last_linear.weight, gain = 0.01)
+        # optional PopArt output head - van Hasselt et al. (2016)
+
+        if use_popart:
+            self.net = mlp_klass(self.dim_in, *dim_hiddens, activation = activation, activate_last = True)
+            self.popart = PopArt(self.dim_hidden, 1, **(dict(beta = popart_beta, init_gain = 0.01) | popart_kwargs))
+        else:
+            self.net = mlp_klass(self.dim_in, *dim_hiddens, 1, activation = activation)
+            self.popart = None
+            last_layer = self.net.layers[-1]
+            last_linear = last_layer[0] if normed_mlp else last_layer
+            torch.nn.init.zeros_(last_linear.bias)
+            torch.nn.init.orthogonal_(last_linear.weight, gain = 0.01)
+
+    @property
+    def use_popart(self) -> bool:
+        return exists(self.popart)
 
     @staticmethod
     def calc_returns(
@@ -867,6 +882,9 @@ class Critic(Module):
         x = safe_cat((state, align(goal), align(sim_context)), dim = -1)
         assert_shape(x, '... d', d = self.dim_in)
 
+        if self.use_popart:
+            return self.net(x)
+
         for layer in self.net.layers[:-1]:
             x = layer(x)
 
@@ -881,6 +899,7 @@ class Critic(Module):
         mask = None,                        # (b n)
         *,
         update_normalizer: bool | None = None,
+        update_popart: bool = True,
         state_noise_scale: float | None = None
     ):
         hidden = self.latent(
@@ -890,6 +909,9 @@ class Critic(Module):
             update_normalizer = default(update_normalizer, self.training and exists(returns)),
             state_noise_scale = state_noise_scale
         )
+
+        if self.use_popart:
+            return self.popart(hidden, returns, mask = mask, update_stats = update_popart)
 
         values = rearrange(self.net.layers[-1](hidden), '... 1 -> ...')
 
@@ -2254,6 +2276,7 @@ class SuperMimic(Module):
         use_median_grad_clip: bool | None = None,
         median_grad_clip_mult = 10.,
         risk_aversion: float = 0.,
+        normalize_actor_loss_by_popart: bool = False,
         use_world_model_embed: bool | None = None,
         dim_world_model_embed_out: int | None = None,
         world_model_embed_encoder: Module | None = None,
@@ -2285,6 +2308,7 @@ class SuperMimic(Module):
         # risk-averse rollout weighting (0. = uniform base case; > 0 upweights worse rollouts)
 
         self.risk_aversion = risk_aversion
+        self.normalize_actor_loss_by_popart = normalize_actor_loss_by_popart
 
         # world-model-augmented policy context (unprivileged embed) - Liu et al. (2026, WM-LOCO)
 
@@ -2346,6 +2370,8 @@ class SuperMimic(Module):
 
             ema_kwargs = dict(critic_ema_kwargs)
             ignore_prefixes = set(ema_kwargs.pop('ignore_startswith_names', set())) | {'state_normalizer'}
+            if exists(get_popart(critic)):
+                ignore_prefixes |= {f'popart.{name}' for name in PopArt.STAT_BUFFERS}
 
             self.ema_critic = EMA(
                 critic,
@@ -2426,16 +2452,35 @@ class SuperMimic(Module):
         return self.ema_critic.ema_model if exists(self.ema_critic) else self.critic
 
     @torch.no_grad()
+    def _sync_ema_popart(self, *, preserve_outputs: bool = True):
+        src, ema = get_popart(self.critic), get_popart(self.ema_critic.ema_model)
+        if exists(src) and exists(ema) and src is not ema:
+            ema.sync_stats_from(src, preserve_outputs = preserve_outputs)
+
+    @torch.no_grad()
     def update_ema(self):
         if exists(self.ema_critic):
+            if not self.ema_critic.is_frozen:
+                self._sync_ema_popart(preserve_outputs = True)
             self.ema_critic.update()
         return self
 
     @torch.no_grad()
     def sync_ema_critic(self):
         if exists(self.ema_critic):
+            self._sync_ema_popart(preserve_outputs = False)
             self.ema_critic.copy_params_from_model_to_ema()
         return self
+
+    def prepare_critic_inputs(self, states: State, goals: State | None = None, critic: Module | None = None):
+        critic = default(critic, self.critic)
+        if exists(self.critic_state_key):
+            states = select_key(states, self.critic_state_key)
+        if not self.structured_critic and not isinstance(critic, Critic):
+            states = flatten_state(states)
+        if exists(goals):
+            goals = flatten_state(goals)
+        return states, goals
 
     def critic_value(
         self,
@@ -2450,15 +2495,7 @@ class SuperMimic(Module):
         critic = default(critic, self.target_critic if use_target else self.critic)
         assert exists(critic), '`critic` was not passed to `SuperMimic`'
 
-        if exists(self.critic_state_key):
-            states = select_key(states, self.critic_state_key)
-
-        if not self.structured_critic and not isinstance(critic, Critic):
-            states = flatten_state(states)
-
-        if exists(goals):
-            goals = flatten_state(goals)
-
+        states, goals = self.prepare_critic_inputs(states, goals, critic = critic)
         norm_kwarg = dict(update_normalizer = update_normalizer) if isinstance(critic, Critic) else dict()
         return critic(states, goals, sim_context, **norm_kwarg)
 
@@ -2583,7 +2620,8 @@ class SuperMimic(Module):
         use_median_grad_clip: bool | None = None,
         median_grad_clip_mult: float | None = None,
         baseline_value: Tensor | None = None, # (b,) optional V(s_0) baseline for advantage risk weighting
-        risk_aversion: float | None = None
+        risk_aversion: float | None = None,
+        normalize_by_popart: bool | None = None
     ):
         discount_factor = default(discount_factor, self.discount_factor)
         k = default(num_explorative_rollouts, self.num_explorative_rollouts)
@@ -2618,12 +2656,7 @@ class SuperMimic(Module):
 
         if not exists(bootstrap_value) and exists(self.critic):
             assert exists(final_state), '`final_state` must be passed when `critic` is set'
-            if exists(self.critic_state_key):
-                final_state = select_key(final_state, self.critic_state_key)
-
-            if not self.structured_critic:
-                final_state = flatten_state(final_state)
-            final_goal = flatten_state(final_goal) if exists(final_goal) else None
+            final_state, final_goal = self.prepare_critic_inputs(final_state, final_goal, critic = self.target_critic)
 
             with frozen(self.target_critic, eval = True):
                 bootstrap_value = self.target_critic(final_state, final_goal, sim_context)
@@ -2634,6 +2667,12 @@ class SuperMimic(Module):
 
         losses = select_explorative_loss(-self.assoc_scan(gates, rewards)[:, 0], k)
         losses = risk_weight_rollout_losses(losses, default(risk_aversion, self.risk_aversion), baseline = baseline_value)
+
+        if default(normalize_by_popart, self.normalize_actor_loss_by_popart):
+            popart = get_popart(self.target_critic)
+            if exists(popart):
+                assert popart.dim_out == 1, 'scalar PopArt required to normalize actor loss'
+                losses = losses / popart.std.to(losses)
 
         if self.should_median_grad_clip(horizon, use_median_grad_clip) and losses.requires_grad:
             assert exists(self._action_probe), 'pass `use_median_grad_clip = True` to `SuperMimic` or `forward`'

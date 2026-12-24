@@ -558,3 +558,18 @@ $ uv run train_allegro_rotate.py --shape tetrahedron   # cube | tri_prism | tetr
     howpublished = {\url{https://github.com/asimovinc/asimov-1}},
 }
 ```
+
+```bibtex
+@inproceedings{vanhasselt2016popart,
+    title     = {Learning values across many orders of magnitude},
+    author    = {Hado van Hasselt and Arthur Guez and Matteo Hessel and Volodymyr Mnih and David Silver},
+    booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+    volume    = {29},
+    pages     = {4287--4295},
+    year      = {2016},
+    eprint    = {1602.07714},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url       = {https://arxiv.org/abs/1602.07714},
+}
+```

@@ -31,6 +31,7 @@ from supermimic_pytorch.supermimic import (
     exists
 )
 from supermimic_pytorch.world_model_trainer import WorldModelTrainer, separate_weight_decayable_params, unpack_buffer_batch
+from supermimic_pytorch.popart import get_popart
 
 # types & constants
 
@@ -885,6 +886,11 @@ class PolicyOptimizer(Module):
 
         return calc_gae(rewards, values, return_advantages = True, **gae_kwargs)
 
+    def _update_popart(self, returns: Tensor | None, mask: Tensor | None = None):
+        popart = get_popart(self.critic)
+        if exists(popart) and exists(returns):
+            popart.update_stats(returns, mask = mask)
+
     def value_loss(
         self,
         states: State,
@@ -892,11 +898,25 @@ class PolicyOptimizer(Module):
         *,
         goals: State | None = None,
         sim_context: Tensor | None = None,
-        mask: Tensor | None = None
+        mask: Tensor | None = None,
+        update_popart: bool = False
     ) -> Tensor:
+        if isinstance(self.critic, Critic):
+            states, goals = self.supermimic.prepare_critic_inputs(states, goals, critic = self.critic)
+            return self.critic(
+                states, goals, sim_context,
+                returns = returns, mask = mask,
+                update_normalizer = False, update_popart = update_popart
+            )
+
         values = self.supermimic.critic_value(states, goals = goals, sim_context = sim_context, critic = self.critic)
-        loss = F.mse_loss(values, returns.detach(), reduction = 'none')
-        return masked_mean(loss, mask)
+        popart = get_popart(self.critic)
+        if exists(popart):
+            if self.critic.training and update_popart:
+                popart.update_stats(returns, mask = mask)
+            return popart.mse_loss(values, returns, mask = mask)
+
+        return masked_mean(F.mse_loss(values, returns.detach(), reduction = 'none'), mask)
 
     def _compute_losses(
         self,
@@ -1123,6 +1143,7 @@ class PolicyOptimizer(Module):
 
         flat_states, flat_returns = flatten_bt((rollout.states, rollout.returns))
         self.critic.train()
+        self._update_popart(flat_returns)
 
         for indices in iter_minibatches(flat_returns.shape[0], self.minibatch_size, self.epochs, self.device):
             v_loss = self.value_loss(slice_tree(flat_states, indices), flat_returns[indices])
@@ -1332,6 +1353,8 @@ class PolicyOptimizer(Module):
 
         for module in self.trained_modules:
             module.train()
+
+        self._update_popart(rollout.returns)
 
         max_abs_log_ratio = 0.
 

@@ -3,6 +3,10 @@ from supermimic_pytorch.welford_normalizer import (
     welford_combine
 )
 
+from supermimic_pytorch.popart import (
+    PopArt
+)
+
 from supermimic_pytorch.supermimic import (
     WorldModel,
     WorldModelEmbedEncoder,

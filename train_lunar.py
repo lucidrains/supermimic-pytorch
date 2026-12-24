@@ -429,7 +429,11 @@ def main(
     cotrain_bptt_horizon = 8,
     cotrain_bptt_kl_weight = 1.0,
     cotrain_bptt_pcgrad = True,
-    cotrain_bptt_stop_iter: int | None = None
+    cotrain_bptt_stop_iter: int | None = None,
+    cotrain_reward_scale = 10.,
+    use_popart = False,
+    popart_beta = 1e-2,
+    popart_scale_actor_loss = False
 ):
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -524,7 +528,9 @@ def main(
         dim_sim_context = 0,
         dim_hiddens = (256, 256),
         activation = SiLU(),
-        normed_mlp = True
+        normed_mlp = True,
+        use_popart = use_popart,
+        popart_beta = popart_beta
     ).to(device)
 
     supermimic = SuperMimic(
@@ -544,7 +550,8 @@ def main(
         explorative_latent_scale = explorative_latent_scale,
         wm_explorative_latent_scale = wm_imag_explorative_latent_scale,
         use_median_grad_clip = use_median_grad_clip,
-        median_grad_clip_mult = median_grad_clip_mult
+        median_grad_clip_mult = median_grad_clip_mult,
+        normalize_actor_loss_by_popart = popart_scale_actor_loss
     ).to(device)
 
     # world model trainer & replay buffer
@@ -651,7 +658,7 @@ def main(
     # optional co-trained PPO + PCGrad(world-model BPTT) path
 
     if cotrain_ppo:
-        reward_scale_val = 10.
+        reward_scale_val = float(cotrain_reward_scale)
         cotrain_eval_every = 5
 
         def get_state():
@@ -905,7 +912,7 @@ def main(
                 )
 
                 if exists(term):
-                    critic_loss = critic_loss + terminal_anchor_weight * critic(term.state, returns = term.reward / reward_scale)
+                    critic_loss = critic_loss + terminal_anchor_weight * critic(term.state, returns = term.reward / reward_scale, update_popart = False)
 
             critic_opt.zero_grad()
             critic_loss.backward()
@@ -1013,6 +1020,7 @@ def main(
                 (prefix_len > 0, f'obs={obs_window}, act={action_window}, {history_pad_mode}'),
                 (action_smoothness_weight > 0, f'smooth={action_smoothness_weight}'),
                 (imagination_horizon != 24, f'H={imagination_horizon}'),
+                (use_popart, 'popart'),
                 (supermimic.should_median_grad_clip(imagination_horizon), f'medclip={median_grad_clip_mult:g}')
             )
             save_returns_plot(train_returns, eval_steps, eval_means, out_path / 'returns.png', title = f'{env_name} — SuperMimic{suffix}')
