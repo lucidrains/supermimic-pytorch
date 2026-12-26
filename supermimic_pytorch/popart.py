@@ -7,8 +7,9 @@ from torch.amp import autocast
 from torch.nn import Linear, Module, init
 import torch.nn.functional as F
 
-from einops import rearrange
+from einops import pack, rearrange, reduce, repeat, unpack
 from torch_einops_utils import masked_mean
+from x_mlps_pytorch import GroupedLinear
 
 from supermimic_pytorch.welford_normalizer import is_distributed
 
@@ -90,23 +91,33 @@ class PopArt(Module):
         min_std: float = 1e-2,
         max_std: float = 1e6,
         init_gain: float = 0.01,
-        squeeze_out: bool = True
+        squeeze_out: bool = True,
+        groups: int = 1
     ):
         super().__init__()
         assert dim_in > 0 and dim_out > 0
+        assert groups >= 1, '`groups` must be >= 1'
+        assert groups == 1 or dim_out == 1, 'grouped PopArt requires `dim_out == 1`'
         assert 0. < beta <= 1., '`beta` must be in (0, 1]'
         assert 0. < min_std <= max_std, '`min_std` must be positive and <= `max_std`'
 
         self.dim_in = dim_in
         self.dim_out = dim_out
+        self.groups = int(groups)
         self.beta = float(beta)
         self.min_std = float(min_std)
         self.max_std = float(max_std)
         self.squeeze_out = squeeze_out and dim_out == 1
         self.frozen = False
 
-        self.linear = Linear(dim_in, dim_out)
-        init.orthogonal_(self.linear.weight, gain = init_gain)
+        if self.groups > 1:
+            self.linear = GroupedLinear(dim_in * self.groups, self.groups, groups = self.groups)
+            for weight in self.linear.weight:
+                init.orthogonal_(weight, gain = init_gain)
+        else:
+            self.linear = Linear(dim_in, dim_out)
+            init.orthogonal_(self.linear.weight, gain = init_gain)
+
         init.zeros_(self.linear.bias)
 
         self.register_buffer('mean', zeros(dim_out))
@@ -162,7 +173,16 @@ class PopArt(Module):
 
     def forward_normalized(self, hidden: Tensor) -> Tensor:
         with autocast(hidden.device.type, enabled = False):
-            out = self.linear(hidden.to(self.linear.weight.dtype))
+            hidden = hidden.to(self.linear.weight.dtype)
+
+            if self.groups > 1:
+                hidden, packed_shape = pack([hidden], '* d')
+                out = self.linear(hidden)
+                out, = unpack(out, packed_shape, '* d')
+                return out
+
+            out = self.linear(hidden)
+
         return rearrange(out, '... 1 -> ...') if self.squeeze_out else out
 
     @torch.no_grad()
@@ -178,10 +198,12 @@ class PopArt(Module):
 
         w_calc = w.to(calc_dtype)
         b_calc = b.to(calc_dtype)
-        w_new = w_calc * rearrange(old_s / new_s, 'd -> d 1')
+
+        pattern = '1 -> 1 1 1' if self.groups > 1 else 'd -> d 1'
+        w_new = w_calc * rearrange(old_s / new_s, pattern)
         b_new = (b_calc * old_s + (old_m - new_m)) / new_s
 
-        w.copy_(torch.where(rearrange(changed, 'd -> d 1'), w_new, w_calc).to(w.dtype))
+        w.copy_(torch.where(rearrange(changed, pattern), w_new, w_calc).to(w.dtype))
         b.copy_(torch.where(changed, b_new, b_calc).to(b.dtype))
         torch.clear_autocast_cache()
 
@@ -261,7 +283,16 @@ class PopArt(Module):
                 self.update_stats(targets, mask = mask)
 
             pred_norm = self.forward_normalized(hidden)
-            losses = F.mse_loss(pred_norm, self.normalize(targets.to(pred_norm.dtype)), reduction = 'none')
+            norm_targets = self.normalize(targets.to(pred_norm.dtype))
+
+            if self.groups > 1:
+                norm_targets = repeat(norm_targets, '... -> ... g', g = self.groups)
+
+            losses = F.mse_loss(pred_norm, norm_targets, reduction = 'none')
+
+            if self.groups > 1:
+                losses = reduce(losses, '... g -> ...', 'sum')
+
             return self._reduce_loss(losses, mask)
 
         normalized = self.forward_normalized(hidden)

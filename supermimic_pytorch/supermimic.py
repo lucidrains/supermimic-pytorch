@@ -6,14 +6,14 @@ from typing import Callable, Literal, Sequence
 
 import torch
 from torch import Tensor, as_tensor, autograd, cat, is_tensor
-from torch.nn import Module, Parameter, Linear, Sequential, Tanh, GELU, Identity, GRUCell, RMSNorm
+from torch.nn import Module, ModuleList, Parameter, Linear, Sequential, Tanh, GELU, Identity, GRUCell, RMSNorm
 import torch.nn.functional as F
 from torch.utils._pytree import tree_map, tree_leaves
 
 # ein equations
 
 import einx
-from einops import rearrange, reduce, pack, repeat
+from einops import rearrange, reduce, pack, unpack, repeat
 from torch_einops_utils import (
     binary_cross_entropy_with_logits,
     exclusive_cumprod,
@@ -37,7 +37,7 @@ from torch_einops_utils.shape import assert_shape, is_shape, shape, size
 
 # mlps
 
-from x_mlps_pytorch import MLP, MimoMLP
+from x_mlps_pytorch import GroupedLinear, MLP, MimoMLP
 from x_mlps_pytorch.normed_mlp import MLP as NormedMLP
 
 from ema_pytorch import EMA
@@ -773,7 +773,77 @@ class HumanoidActor(StructuredActor):
 
         return (out, next_hidden) if return_hidden else out
 
+# grouped multi-head blocks (via GroupedLinear from x-mlps-pytorch)
+
+class GroupedLayerNorm(Module):
+    def __init__(self, dim: int, groups: int, eps: float = 1e-5):
+        super().__init__()
+        self.dim = dim
+        self.groups = groups
+        self.eps = eps
+        self.weight = Parameter(torch.ones(groups, dim))
+        self.bias = Parameter(torch.zeros(groups, dim))
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = rearrange(x, '... (g d) -> ... g d', g = self.groups, d = self.dim)
+        x = F.layer_norm(x, (self.dim,), eps = self.eps)
+        x = x * self.weight + self.bias
+        return rearrange(x, '... g d -> ... (g d)')
+
+class GroupedMLP(Module):
+    def __init__(
+        self,
+        *dims: int,
+        groups: int = 2,
+        activation = GELU(),
+        normed: bool = False,
+        activate_last: bool = False
+    ):
+        super().__init__()
+        assert len(dims) > 1 and groups >= 1
+        self.dim_in = dims[0]
+        self.dim_out = dims[-1]
+        self.groups = groups
+
+        layers = []
+        pairs = tuple(zip(dims[:-1], dims[1:]))
+
+        for ind, (dim_in, dim_out) in enumerate(pairs, start = 1):
+            is_last = ind == len(pairs)
+            linear = GroupedLinear(dim_in * groups, dim_out * groups, groups = groups)
+
+            if not is_last or activate_last:
+                norm = (GroupedLayerNorm(dim_out, groups),) if normed else ()
+                layer = Sequential(linear, *norm, activation)
+            else:
+                layer = Sequential(linear)
+
+            layers.append(layer)
+
+        self.layers = ModuleList(layers)
+
+    def forward(
+        self,
+        x: Tensor,
+        *,
+        stop_before_last: bool = False
+    ) -> Tensor:
+        x, packed_shape = pack([x], '* d')
+
+        if x.shape[-1] == self.dim_in:
+            x = repeat(x, 'n d -> n (g d)', g = self.groups)
+
+        layers = self.layers[:-1] if stop_before_last else self.layers
+        for layer in layers:
+            x = layer(x)
+
+        out, = unpack(x, packed_shape, '* d')
+        return out
+
 # critic
+# clipped twin critics (`min` for actor bootstrap, `mean` for unbiased TD(lambda)) suppress value
+# overestimation (van Hasselt 2010; Fujimoto et al. 2018); R1 input-gradient smoothness
+# (Mescheder et al. 2018) curbs sharp spurious maxima under analytic BPTT (Wang et al. 2026)
 
 class Critic(Module):
     assoc_scan = AssocScan(reverse = True)
@@ -791,10 +861,16 @@ class Critic(Module):
         state_noise_scale: float = 0.,
         use_popart: bool = False,
         popart_beta: float = 1e-2,
-        popart_kwargs: dict = dict()
+        popart_kwargs: dict = dict(),
+        num_heads: int = 2,
+        smoothness_weight: float = 1e-3,
+        smoothness_subsample: int | None = 256
     ):
         super().__init__()
         assert state_noise_scale >= 0., '`state_noise_scale` must be non-negative'
+        assert num_heads >= 1, '`num_heads` must be >= 1'
+        assert smoothness_weight >= 0., '`smoothness_weight` must be non-negative'
+        assert not exists(smoothness_subsample) or smoothness_subsample >= 1, '`smoothness_subsample` must be >= 1'
 
         mlp_klass = MLP if not normed_mlp else NormedMLP
 
@@ -802,19 +878,46 @@ class Critic(Module):
         self.dim_hidden = last(dim_hiddens)
         self.state_normalizer = resolve_normalizer(state_normalizer, data_shape = dim_state)
         self.state_noise_scale = float(state_noise_scale)
+        self.num_heads = int(num_heads)
+        self.smoothness_weight = float(smoothness_weight)
+        self.smoothness_subsample = int(smoothness_subsample) if exists(smoothness_subsample) else None
 
         # optional PopArt output head - van Hasselt et al. (2016)
+        # multi-head critics use fused GroupedLinear layers from x-mlps-pytorch
+
+        out_dims = () if use_popart else (1,)
+
+        if self.num_heads > 1:
+            self.net = GroupedMLP(
+                self.dim_in, *dim_hiddens, *out_dims,
+                groups = self.num_heads,
+                activation = activation,
+                normed = normed_mlp,
+                activate_last = use_popart
+            )
+        else:
+            self.net = mlp_klass(
+                self.dim_in, *dim_hiddens, *out_dims,
+                activation = activation,
+                activate_last = use_popart
+            )
 
         if use_popart:
-            self.net = mlp_klass(self.dim_in, *dim_hiddens, activation = activation, activate_last = True)
-            self.popart = PopArt(self.dim_hidden, 1, **(dict(beta = popart_beta, init_gain = 0.01) | popart_kwargs))
+            self.popart = PopArt(
+                self.dim_hidden, 1,
+                **(dict(beta = popart_beta, init_gain = 0.01) | popart_kwargs | dict(groups = self.num_heads))
+            )
         else:
-            self.net = mlp_klass(self.dim_in, *dim_hiddens, 1, activation = activation)
             self.popart = None
             last_layer = self.net.layers[-1]
-            last_linear = last_layer[0] if normed_mlp else last_layer
+            last_linear = last_layer[0] if isinstance(last_layer, Sequential) else last_layer
             torch.nn.init.zeros_(last_linear.bias)
-            torch.nn.init.orthogonal_(last_linear.weight, gain = 0.01)
+
+            if last_linear.weight.ndim == 3:
+                for weight in last_linear.weight:
+                    torch.nn.init.orthogonal_(weight, gain = 0.01)
+            else:
+                torch.nn.init.orthogonal_(last_linear.weight, gain = 0.01)
 
     @property
     def use_popart(self) -> bool:
@@ -855,7 +958,7 @@ class Critic(Module):
         gae = Critic.assoc_scan(gates, deltas)
         return gae + values
 
-    def latent(
+    def _prepare_input(
         self,
         state: State,
         goal = None,
@@ -881,6 +984,53 @@ class Critic(Module):
 
         x = safe_cat((state, align(goal), align(sim_context)), dim = -1)
         assert_shape(x, '... d', d = self.dim_in)
+        return x
+
+    def _head_values_from_input(self, x: Tensor) -> Tensor:
+        if self.use_popart:
+            vals = self.popart(self.net(x))
+            return vals if self.num_heads > 1 else rearrange(vals, '... -> ... 1')
+        return self.net(x)
+
+    def _r1_gradient_penalty(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
+        x_flat, _ = pack([x.detach()], '* d')
+
+        if exists(mask):
+            x_flat = x_flat[rearrange(mask, '... -> (...)') > 0]
+
+        if x_flat.shape[0] == 0:
+            return x.new_zeros(())
+
+        if exists(self.smoothness_subsample) and x_flat.shape[0] > self.smoothness_subsample:
+            indices = torch.randint(x_flat.shape[0], (self.smoothness_subsample,), device = x_flat.device)
+            x_flat = x_flat[indices]
+
+        # independent per-group copies yield exact per-head input gradients in one autograd pass
+
+        x_gp = repeat(x_flat, 'n d -> n (g d)', g = self.num_heads).detach().requires_grad_(True)
+        values = self._head_values_from_input(x_gp)
+        grads, = autograd.grad(values.float().sum(), x_gp, create_graph = True)
+
+        grads = rearrange(grads.float(), 'n (g d) -> n g d', g = self.num_heads)
+        return reduce(grads.square(), 'n g d -> n g', 'sum').mean(dim = 0).sum()
+
+    def latent(
+        self,
+        state: State,
+        goal = None,
+        sim_context = None,
+        *,
+        update_normalizer: bool = False,
+        state_noise_scale: float | None = None
+    ) -> Tensor:
+        x = self._prepare_input(
+            state, goal = goal, sim_context = sim_context,
+            update_normalizer = update_normalizer, state_noise_scale = state_noise_scale
+        )
+
+        if self.num_heads > 1:
+            h = self.net(x, stop_before_last = not self.use_popart)
+            return reduce(h, '... (g d) -> ... d', 'mean', g = self.num_heads)
 
         if self.use_popart:
             return self.net(x)
@@ -889,6 +1039,21 @@ class Critic(Module):
             x = layer(x)
 
         return x
+
+    def actor_value(
+        self,
+        state: State,
+        goal = None,
+        sim_context = None,
+        *,
+        update_normalizer: bool = False,
+        state_noise_scale: float | None = None
+    ) -> Tensor:
+        x = self._prepare_input(
+            state, goal = goal, sim_context = sim_context,
+            update_normalizer = update_normalizer, state_noise_scale = state_noise_scale
+        )
+        return reduce(self._head_values_from_input(x), '... g -> ...', 'min')
 
     def forward(
         self,
@@ -902,7 +1067,7 @@ class Critic(Module):
         update_popart: bool = True,
         state_noise_scale: float | None = None
     ):
-        hidden = self.latent(
+        x = self._prepare_input(
             state,
             goal = goal,
             sim_context = sim_context,
@@ -910,21 +1075,20 @@ class Critic(Module):
             state_noise_scale = state_noise_scale
         )
 
-        if self.use_popart:
-            return self.popart(hidden, returns, mask = mask, update_stats = update_popart)
-
-        values = rearrange(self.net.layers[-1](hidden), '... 1 -> ...')
-
         if not exists(returns):
-            return values
+            return reduce(self._head_values_from_input(x), '... g -> ...', 'mean')
 
-        loss = F.mse_loss(
-            values,
-            returns.detach(),
-            reduction = 'none'
-        )
+        if self.use_popart:
+            loss = self.popart(self.net(x), returns, mask = mask, update_stats = update_popart)
+        else:
+            vals = self._head_values_from_input(x)
+            target = repeat(returns.detach(), '... -> ... g', g = self.num_heads)
+            loss = masked_mean(reduce(F.mse_loss(vals, target, reduction = 'none'), '... g -> ...', 'sum'), mask)
 
-        return masked_mean(loss, mask)
+        if self.smoothness_weight > 0. and torch.is_grad_enabled():
+            loss = loss + self.smoothness_weight * self._r1_gradient_penalty(x, mask)
+
+        return loss
 
 # physics priors - Xing et al. (2026, DynaMimic)
 
@@ -2659,7 +2823,11 @@ class SuperMimic(Module):
             final_state, final_goal = self.prepare_critic_inputs(final_state, final_goal, critic = self.target_critic)
 
             with frozen(self.target_critic, eval = True):
-                bootstrap_value = self.target_critic(final_state, final_goal, sim_context)
+                bootstrap_value = (
+                    self.target_critic.actor_value(final_state, final_goal, sim_context)
+                    if isinstance(self.target_critic, Critic) else
+                    self.target_critic(final_state, final_goal, sim_context)
+                )
 
         if exists(bootstrap_value):
             rewards, _ = pack([rewards, bootstrap_value], 'b *')

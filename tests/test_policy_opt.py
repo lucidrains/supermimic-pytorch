@@ -242,7 +242,8 @@ def test_policy_opt_methods_match_x_ppo_and_default_hpo(method, per_action_dim):
         **extra
     ).mean()
     assert torch.allclose(losses.actor, ref_actor_loss, atol = 1e-6)
-    assert torch.allclose(losses.critic, torch.nn.functional.mse_loss(sm.critic_value(states), gae.returns), atol = 1e-6)
+    expected_critic_loss = critic(states, returns = gae.returns, update_normalizer = False, update_popart = False)
+    assert torch.allclose(losses.critic, expected_critic_loss, atol = 1e-5)
 
     losses.total.backward()
     assert has_nonzero_grads(actor)

@@ -139,7 +139,7 @@ def test_critic_latent_both_mlp_variants():
         assert critic.dim_hidden == 32
         v = critic(states)
         assert v.shape == (6,)
-        assert torch.allclose(v, critic.net(states).squeeze(-1), atol = 1e-6)
+        assert torch.allclose(v, critic.net(states).mean(dim = -1), atol = 1e-6)
 
 
 def test_actor_critic_losses_forwards_sim_context():
