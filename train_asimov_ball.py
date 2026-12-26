@@ -81,6 +81,16 @@ FEET = ('left', 'right')
 BALL_RADIUS = 0.40
 BALL_MASS = 15.0
 
+PROJ_SPECS = (
+    # (name, shape, size, mass, base_rgb, accent_rgb)
+    ('proj_sphere_0', 'sphere', (0.110, 0.0, 0.0),     1.6, (238, 96, 28),  (252, 240, 210)),
+    ('proj_cube_0',   'box',    (0.095, 0.095, 0.095), 1.8, (242, 192, 34), (72, 54, 24)),
+    ('proj_sphere_1', 'sphere', (0.125, 0.0, 0.0),     2.3, (24, 192, 158), (242, 248, 246)),
+    ('proj_cube_1',   'box',    (0.105, 0.105, 0.105), 2.5, (212, 54, 148), (248, 224, 240)),
+)
+NUM_PROJ = len(PROJ_SPECS)
+PROJ_PARK_XY = 80.0
+
 # heading-frame, translation- & yaw-invariant state layout:
 # proprio [0:56]:  g(3), ang_local(3), q_rel(25), dq(25)
 # ball    [56:83]: com_v(3), pelvis_h(1), com_rel_xy(2), pelvis_rel(3),
@@ -199,6 +209,23 @@ def make_circus_ball_texture(w = 256, h = 128) -> np.ndarray:
     dots = (4. * ((u * 12.) % 1. - 0.5) ** 2 + ((v - 0.5) / 0.06) ** 2) < 0.35
     return np.ascontiguousarray(np.where(dots[:, :, None], rgb(245, 240, 225), img), dtype = np.uint8)
 
+def make_proj_sphere_texture(base_rgb, accent_rgb, w = 128, h = 64) -> np.ndarray:
+    u = np.linspace(0., 1., w, endpoint = False)[None, :]
+    v = np.linspace(0., 1., h, endpoint = False)[:, None]
+    base = np.array(base_rgb, dtype = np.uint8)
+    acc = np.array(accent_rgb, dtype = np.uint8)
+    stripe = (np.abs(v - 0.5) < 0.09) | (((np.floor(u * 6.) % 2) == 0) & (np.abs(v - 0.5) < 0.24))
+    return np.ascontiguousarray(np.where(stripe[:, :, None], acc, base), dtype = np.uint8)
+
+def make_proj_cube_texture(base_rgb, accent_rgb, w = 64, h = 64) -> np.ndarray:
+    u = np.linspace(0., 1., w, endpoint = False)[None, :]
+    v = np.linspace(0., 1., h, endpoint = False)[:, None]
+    base = np.array(base_rgb, dtype = np.uint8)
+    acc = np.array(accent_rgb, dtype = np.uint8)
+    border = (u < 0.12) | (u > 0.88) | (v < 0.12) | (v > 0.88)
+    diag = (np.abs(u - v) < 0.06) | (np.abs(u + v - 1.) < 0.06)
+    return np.ascontiguousarray(np.where((border | diag)[:, :, None], acc, base), dtype = np.uint8)
+
 def build_asimov_ball_model(
     mjcf_path: Path,
     *,
@@ -243,30 +270,100 @@ def build_asimov_ball_model(
     bg.type, bg.size, bg.mass, bg.material = mujoco.mjtGeom.mjGEOM_SPHERE, [ball_radius, 0., 0.], ball_mass, 'circus_ball_mat'
     bg.group, bg.contype, bg.conaffinity, bg.condim, bg.friction = 0, 1, 1, 6, [1.1, 0.005, 0.001]
 
+    # physical rigid-body projectile pool (spheres + cubes thrown at humanoid & circus sphere)
+
+    for idx, (pname, shape, sz, mass, base_rgb, acc_rgb) in enumerate(PROJ_SPECS):
+        ptex_img = make_proj_sphere_texture(base_rgb, acc_rgb) if shape == 'sphere' else make_proj_cube_texture(base_rgb, acc_rgb)
+        ptex = spec.add_texture(name = f'{pname}_tex')
+        ptex.type = mujoco.mjtTexture.mjTEXTURE_2D
+        ptex.width, ptex.height, ptex.nchannel, ptex.data = ptex_img.shape[1], ptex_img.shape[0], 3, ptex_img.tobytes()
+
+        pmat = spec.add_material(name = f'{pname}_mat')
+        pmat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = f'{pname}_tex'
+        pmat.specular, pmat.shininess, pmat.reflectance = 0.40, 0.45, 0.04
+
+        pb = spec.worldbody.add_body(name = pname, pos = [PROJ_PARK_XY + 4. * idx, PROJ_PARK_XY, sz[0] + 1e-3])
+        pb.add_freejoint(name = f'{pname}_jnt')
+        pg = pb.add_geom(name = f'{pname}_geom')
+        pg.type = mujoco.mjtGeom.mjGEOM_SPHERE if shape == 'sphere' else mujoco.mjtGeom.mjGEOM_BOX
+        pg.size, pg.mass, pg.material = list(sz), mass, f'{pname}_mat'
+        pg.group, pg.contype, pg.conaffinity, pg.condim = 0, 2, 1, 4
+        pg.friction = [0.55, 0.005, 0.001]
+        pg.solref = [0.012, 0.55]
+
     model = spec.compile()
     model.opt.timestep = PHYSICS_DT
     return model
 
-# adversarial pushes (biomechanical wrenches + rolling-sphere kicks + critic -dV/dv shoves + imagined impulses)
+# adversarial throws (physical spheres & cubes hurled at humanoid torso/pelvis & circus sphere underneath,
+# guided by biomechanical vulnerability + critic -dV/dv gradients, plus imagined impulses for WM-BPTT)
+
+def _rand_quat(rng: np.random.Generator) -> np.ndarray:
+    q = rng.normal(size = 4)
+    n = float(np.linalg.norm(q))
+    return q / n if n > 1e-8 else np.array([1., 0., 0., 0.], dtype = np.float64)
 
 class BallAdversarialPush:
-    def __init__(self, scale: float = 0., adv_prob: float = 0.60, ball_kick_scale: float = 1.0):
+    def __init__(self, scale: float = 0., adv_prob: float = 0.65, ball_target_prob: float = 0.40):
         self.scale = float(scale)
         self.adv_prob = float(np.clip(adv_prob, 0., 1.))
-        self.ball_kick_scale = float(ball_kick_scale)
+        self.ball_target_prob = float(np.clip(ball_target_prob, 0., 1.))
         self._state: dict[int, dict] = {}
 
-    def reset(self, data: mujoco.MjData, rng, *, env_idx: int, eval_mode: bool = False):
-        data.xfrc_applied[PELVIS_BODY, :] = 0.
-        self._state[env_idx] = dict(
-            next_force = 65 if eval_mode else int(rng.integers(35, 95)),
-            force_rem = 0,
-            wrench = np.zeros(6, dtype = np.float64),
-            next_imp = 110 if eval_mode else int(rng.integers(55, 130)),
-            next_ball = 155 if eval_mode else int(rng.integers(60, 140)),
+    def _park_slot(self, d: mujoco.MjData, slot: int, qadrs: np.ndarray, vadrs: np.ndarray, half_h: np.ndarray, st: dict | None = None):
+        q, v = int(qadrs[slot]), int(vadrs[slot])
+        d.qpos[q : q + 7] = [PROJ_PARK_XY + 4. * slot, PROJ_PARK_XY, float(half_h[slot]) + 1e-3, 1., 0., 0., 0.]
+        d.qvel[v : v + 6] = 0.
+        if exists(st):
+            st['active'][slot] = False
+            st['hit_step'][slot] = -1
+            st['counted'][slot] = False
+
+    def reset(
+        self,
+        data: mujoco.MjData,
+        rng,
+        *,
+        env_idx: int,
+        proj_qadrs: np.ndarray,
+        proj_vadrs: np.ndarray,
+        proj_half_h: np.ndarray,
+        eval_mode: bool = False
+    ):
+        st = dict(
+            next_throw = 55 if eval_mode else int(rng.integers(35, 85)),
+            active = np.zeros(NUM_PROJ, dtype = bool),
+            launch_step = np.full(NUM_PROJ, -1, dtype = np.int64),
+            hit_step = np.full(NUM_PROJ, -1, dtype = np.int64),
+            counted = np.zeros(NUM_PROJ, dtype = bool),
+            meta = [dict(shape = 'SPHERE', target = 'torso', speed = 0., mass = 0.) for _ in range(NUM_PROJ)],
+            cursor = 0,
             num_events = 0,
             last_label = '',
         )
+        for k in range(NUM_PROJ):
+            self._park_slot(data, k, proj_qadrs, proj_vadrs, proj_half_h, st)
+        self._state[env_idx] = st
+
+    def has_nearby_active(self, data: mujoco.MjData, env_idx: int, ball_body: int, proj_qadrs: np.ndarray, radius: float = 0.95) -> bool:
+        st = self._state.get(env_idx)
+        if not exists(st) or not st['active'].any():
+            return False
+        bx, by = float(data.xpos[ball_body, 0]), float(data.xpos[ball_body, 1])
+        r2 = radius * radius
+        active = st['active']
+        for k in range(NUM_PROJ):
+            if active[k]:
+                q = int(proj_qadrs[k])
+                dx = float(data.qpos[q]) - bx
+                dy = float(data.qpos[q + 1]) - by
+                if dx * dx + dy * dy <= r2:
+                    return True
+        return False
+
+    def active_count(self, env_idx: int) -> int:
+        st = self._state.get(env_idx)
+        return int(st['active'].sum()) if exists(st) else 0
 
     def _adv_azimuth(self, d: mujoco.MjData, ball_body: int, foot_sites: np.ndarray, rng) -> tuple[float, bool]:
         drift = d.subtree_com[PELVIS_BODY, :2] - d.xpos[ball_body, :2]
@@ -290,12 +387,105 @@ class BallAdversarialPush:
 
         return float(rng.uniform(-math.pi, math.pi)), False
 
-    def _pick_azimuth(self, d, ball_body, foot_sites, rng, *, env_idx, ev, eval_mode, k1, k2, bias):
-        if eval_mode:
-            return ((env_idx * k1 + ev * k2 + bias) % (2. * math.pi)), False
-        if rng.random() < self.adv_prob:
-            return self._adv_azimuth(d, ball_body, foot_sites, rng)
-        return float(rng.uniform(-math.pi, math.pi)), False
+    def launch(
+        self,
+        data: mujoco.MjData,
+        sim_step: int,
+        rng,
+        *,
+        env_idx: int,
+        target: str,
+        az: float,
+        speed: float,
+        torso_geom: int,
+        pelvis_geom: int,
+        ball_body: int,
+        ball_dof_adr: int,
+        ball_radius: float,
+        proj_qadrs: np.ndarray,
+        proj_vadrs: np.ndarray,
+        proj_half_h: np.ndarray,
+        eval_mode: bool = False,
+        tag: str = '',
+    ) -> str:
+        st = self._state.get(env_idx)
+        if not exists(st):
+            self.reset(data, rng, env_idx = env_idx, proj_qadrs = proj_qadrs, proj_vadrs = proj_vadrs, proj_half_h = proj_half_h, eval_mode = eval_mode)
+            st = self._state[env_idx]
+
+        # choose an inactive slot in round-robin order (alternating spheres & cubes); recycle oldest if full
+        slot = None
+        for off in range(NUM_PROJ):
+            cand = (st['cursor'] + off) % NUM_PROJ
+            if not st['active'][cand]:
+                slot = cand
+                break
+        if not exists(slot):
+            slot = int(np.argmin(st['launch_step']))
+        st['cursor'] = (slot + 1) % NUM_PROJ
+
+        speed = float(np.clip(speed, 2.2, 7.5))
+        dist = float(np.clip(speed * (0.38 if eval_mode else float(rng.uniform(0.32, 0.46))), 1.35, 2.25))
+        ft = dist / speed
+        u = unit_vec(az)
+
+        if target == 'torso':
+            p_t = data.geom_xpos[torso_geom].copy()
+            if not eval_mode:
+                p_t[2] += float(rng.uniform(-0.08, 0.08))
+            v_t = data.subtree_linvel[PELVIS_BODY][:2]
+        elif target == 'pelvis':
+            p_t = data.geom_xpos[pelvis_geom].copy()
+            if not eval_mode:
+                p_t[2] += float(rng.uniform(-0.02, 0.06))
+            v_t = data.subtree_linvel[PELVIS_BODY][:2]
+        else:
+            p_t = data.xpos[ball_body].copy()
+            p_t[2] = ball_radius + (0.02 if eval_mode else float(rng.uniform(-0.03, 0.08)))
+            v_t = data.qvel[ball_dof_adr : ball_dof_adr + 2]
+
+        p_aim = p_t + np.array([float(v_t[0]) * ft, float(v_t[1]) * ft, 0.], dtype = np.float64)
+        p0 = p_aim - np.array([dist * u[0], dist * u[1], 0.], dtype = np.float64)
+        z_off = 0.16 if target == 'ball' else (0.05 if eval_mode else float(rng.uniform(-0.10, 0.16)))
+        p0[2] = max(float(proj_half_h[slot]) + 0.32, float(p_aim[2]) + z_off)
+        v0 = (p_aim - p0) / ft + np.array([0., 0., 0.5 * 9.81 * ft], dtype = np.float64)
+
+        quat = np.array([1., 0., 0., 0.], dtype = np.float64) if eval_mode else _rand_quat(rng)
+        spin = np.array([4.5, -3.5, 2.5], dtype = np.float64) if eval_mode else rng.uniform(-7.5, 7.5, 3)
+
+        qadr, vadr = int(proj_qadrs[slot]), int(proj_vadrs[slot])
+        data.qpos[qadr : qadr + 7] = [p0[0], p0[1], p0[2], quat[0], quat[1], quat[2], quat[3]]
+        data.qvel[vadr : vadr + 6] = [v0[0], v0[1], v0[2], spin[0], spin[1], spin[2]]
+
+        shape_lbl = 'SPHERE' if PROJ_SPECS[slot][1] == 'sphere' else 'CUBE'
+        mass = float(PROJ_SPECS[slot][3])
+        tgt_lbl = target.upper()
+        prefix = f'{tag} ' if tag else ''
+        lbl = f'{prefix}{shape_lbl} ({mass:.1f}kg) -> {tgt_lbl} {speed:.1f}m/s'
+
+        st['active'][slot] = True
+        st['launch_step'][slot] = sim_step
+        st['hit_step'][slot] = -1
+        st['counted'][slot] = False
+        st['meta'][slot] = dict(shape = shape_lbl, target = tgt_lbl, speed = speed, mass = mass, label = lbl)
+        st['num_events'] += 1
+        st['last_label'] = lbl
+        return lbl
+
+    def record_hit(self, env_idx: int, slot: int, hit_target: str, sim_step: int) -> tuple[bool, str]:
+        st = self._state.get(env_idx)
+        if not exists(st) or not st['active'][slot]:
+            return False, ''
+        is_first = not bool(st['counted'][slot])
+        if st['hit_step'][slot] < 0:
+            st['hit_step'][slot] = sim_step
+        st['counted'][slot] = True
+        if not is_first:
+            return False, ''
+        m = st['meta'][slot]
+        lbl = f'HIT {m["shape"]} -> {hit_target.upper()} ({m["speed"]:.1f}m/s)'
+        st['last_label'] = lbl
+        return True, lbl
 
     def step(
         self,
@@ -304,65 +494,71 @@ class BallAdversarialPush:
         rng,
         *,
         env_idx: int,
+        torso_geom: int,
+        pelvis_geom: int,
         ball_body: int,
         ball_dof_adr: int,
         ball_radius: float,
         foot_sites: np.ndarray,
+        proj_qadrs: np.ndarray,
+        proj_vadrs: np.ndarray,
+        proj_half_h: np.ndarray,
         eval_mode: bool = False
     ) -> tuple[bool, str]:
-        if self.scale <= 0.:
-            data.xfrc_applied[PELVIS_BODY, :] = 0.
-            return False, ''
-
         st = self._state.get(env_idx)
         if not exists(st):
-            self.reset(data, rng, env_idx = env_idx, eval_mode = eval_mode)
+            self.reset(data, rng, env_idx = env_idx, proj_qadrs = proj_qadrs, proj_vadrs = proj_vadrs, proj_half_h = proj_half_h, eval_mode = eval_mode)
             st = self._state[env_idx]
 
-        s, pushed, label = self.scale, False, ''
+        # recycle projectiles after post-impact rebound or flight timeout (and clear slow floor chocks near ball)
+        bpos = data.xpos[ball_body]
+        for k in range(NUM_PROJ):
+            if not st['active'][k]:
+                continue
+            age = sim_step - int(st['launch_step'][k])
+            hs = int(st['hit_step'][k])
+            expired = (hs >= 0 and (sim_step - hs) >= 45) or (age >= 75)
+            if not expired and hs >= 0 and (sim_step - hs) >= 18:
+                q, v = int(proj_qadrs[k]), int(proj_vadrs[k])
+                dxy = math.hypot(float(data.qpos[q] - bpos[0]), float(data.qpos[q + 1] - bpos[1]))
+                spd = float(np.linalg.norm(data.qvel[v : v + 3]))
+                if dxy < ball_radius + 0.30 and spd < 0.45:
+                    expired = True
+            if expired:
+                self._park_slot(data, k, proj_qadrs, proj_vadrs, proj_half_h, st)
 
-        if st['force_rem'] > 0:
-            data.xfrc_applied[PELVIS_BODY, :] = st['wrench']
-            st['force_rem'] -= 1
-            pushed, label = True, st['last_label']
-            if st['force_rem'] == 0:
-                data.xfrc_applied[PELVIS_BODY, :] = 0.
-        elif sim_step >= st['next_force']:
-            az, is_adv = self._pick_azimuth(data, ball_body, foot_sites, rng, env_idx = env_idx, ev = st['num_events'], eval_mode = eval_mode, k1 = 1.3, k2 = 2.1, bias = 0.4)
-            fm = (0.80 if eval_mode else float(rng.uniform(0.45 if is_adv else 0.35, 1.))) * 75. * s
-            u = unit_vec(az)
-            st['wrench'] = np.array([fm * u[0], fm * u[1], 0., 0., 0., 0.], dtype = np.float64)
-            st['force_rem'] = 10 if eval_mode else int(rng.integers(6, 14))
-            st['next_force'] = sim_step + (100 if eval_mode else st['force_rem'] + int(rng.integers(40, 100)))
-            st['num_events'] += 1
-            st['last_label'] = f'SHOVE {fm:.0f}N'
-            data.xfrc_applied[PELVIS_BODY, :] = st['wrench']
-            pushed, label = True, st['last_label']
-        else:
-            data.xfrc_applied[PELVIS_BODY, :] = 0.
+        if self.scale <= 0.:
+            return False, ''
 
-        if st['force_rem'] == 0 and sim_step >= st['next_imp']:
-            az, is_adv = self._pick_azimuth(data, ball_body, foot_sites, rng, env_idx = env_idx, ev = st['num_events'], eval_mode = eval_mode, k1 = 1.7, k2 = 1.9, bias = 1.1)
-            vm = (0.75 if eval_mode else float(rng.uniform(0.40 if is_adv else 0.30, 1.))) * 0.24 * s
-            u = unit_vec(az)
-            data.qvel[:2] += vm * u
-            data.qvel[3:5] += np.array([-u[1], u[0]]) * (0.45 * s * (0.8 if eval_mode else float(rng.uniform(0.4, 1.))))
-            st['next_imp'] = sim_step + (110 if eval_mode else int(rng.integers(55, 130)))
-            st['num_events'] += 1
-            pushed, label = True, f'IMPULSE {vm:.2f}m/s'
+        if sim_step >= st['next_throw']:
+            ev = st['num_events']
+            if eval_mode:
+                # period-5 target cycle coprime to NUM_PROJ=4 so both spheres & cubes hit both humanoid & circus ball
+                target = ('torso', 'ball', 'pelvis', 'ball', 'torso')[ev % 5]
+                az = (env_idx * 1.15 + ev * 1.65 + 0.35) % (2. * math.pi)
+                speed = (2.0 + 4.4 * self.scale) * (0.90 if target != 'ball' else 0.86)
+                st['next_throw'] = sim_step + 65
+            else:
+                r = rng.random()
+                target = 'ball' if r < self.ball_target_prob else ('torso' if r < self.ball_target_prob + 0.35 else 'pelvis')
+                if rng.random() < self.adv_prob:
+                    az, is_adv = self._adv_azimuth(data, ball_body, foot_sites, rng)
+                else:
+                    az, is_adv = float(rng.uniform(-math.pi, math.pi)), False
+                mult = float(rng.uniform(0.72 if is_adv else 0.62, 1.05))
+                speed = (2.0 + 4.4 * self.scale) * mult * (0.94 if target == 'ball' else 1.0)
+                st['next_throw'] = sim_step + int(rng.integers(45, 100))
 
-        if self.ball_kick_scale > 0. and sim_step >= st['next_ball']:
-            az = ((env_idx * 2.1 + st['num_events'] * 2.4) % (2. * math.pi)) if eval_mode else float(rng.uniform(-math.pi, math.pi))
-            bv = (0.75 if eval_mode else float(rng.uniform(0.35, 1.))) * 0.22 * s * self.ball_kick_scale
-            u = unit_vec(az)
-            data.qvel[ball_dof_adr : ball_dof_adr + 2] += bv * u
-            data.qvel[ball_dof_adr + 3] += -bv * u[1] / ball_radius
-            data.qvel[ball_dof_adr + 4] += bv * u[0] / ball_radius
-            st['next_ball'] = sim_step + (125 if eval_mode else int(rng.integers(65, 145)))
-            st['num_events'] += 1
-            pushed, label = True, f'BALL KICK {bv:.2f}m/s'
+            lbl = self.launch(
+                data, sim_step, rng, env_idx = env_idx, target = target, az = az, speed = speed,
+                torso_geom = torso_geom, pelvis_geom = pelvis_geom, ball_body = ball_body,
+                ball_dof_adr = ball_dof_adr, ball_radius = ball_radius,
+                proj_qadrs = proj_qadrs, proj_vadrs = proj_vadrs, proj_half_h = proj_half_h,
+                eval_mode = eval_mode
+            )
+            return True, lbl
 
-        return pushed, label
+        return False, ''
 
 @contextmanager
 def imagined_ball_push(world_model: Module, impulses: Tensor | None):
@@ -397,33 +593,41 @@ def apply_critic_adv_push(
     scale: float,
     cooldown: np.ndarray,
     *,
-    push_prob: float = 0.020
+    push_prob: float = 0.020,
+    stride: int = 4,
 ) -> np.ndarray:
-    pushed = np.zeros(envs.num_envs, dtype = bool)
+    launched = np.zeros(envs.num_envs, dtype = bool)
     if scale <= 0.:
-        return pushed
+        return launched
 
-    cooldown[:] = np.maximum(0, cooldown - 1)
+    cooldown[:] = np.maximum(0, cooldown - stride)
     ready = np.flatnonzero(cooldown <= 0)
     if ready.size == 0:
-        return pushed
+        return launched
 
+    ready_t = as_tensor(ready, dtype = torch.long, device = aug_states_t.device)
     with torch.enable_grad():
-        s_var = aug_states_t.detach().clone().requires_grad_(True)
+        s_var = aug_states_t.index_select(0, ready_t).detach().clone().requires_grad_(True)
         g_s, = torch.autograd.grad(critic(s_var).sum(), s_var)
 
     g_w, g_v, g_bv = g_s[:, 3:5].detach(), g_s[:, 56:58].detach(), g_s[:, 77:79].detach()
     v_np, w_np, bv_np = g_v.norm(dim = -1).cpu().numpy(), g_w.norm(dim = -1).cpu().numpy(), g_bv.norm(dim = -1).cpu().numpy()
     dv_dir = -F.normalize(g_v, dim = -1, eps = 1e-6).cpu().numpy()
-    dw_dir = -F.normalize(g_w, dim = -1, eps = 1e-6).cpu().numpy()
     dbv_dir = -F.normalize(g_bv, dim = -1, eps = 1e-6).cpu().numpy()
 
-    vuln = v_np + 0.35 * w_np + 0.65 * bv_np
+    hum_vuln = v_np + 0.35 * w_np
+    ball_vuln = 0.65 * bv_np
+    vuln = hum_vuln + ball_vuln
     med_vuln = float(np.median(vuln))
+    eff_prob = min(0.85, push_prob * stride)
 
-    for i in ready:
+    for loc_i, i in enumerate(ready):
+        if not envs.push_env_mask[i]:
+            continue
         rng = envs.rngs[i]
-        if rng.random() >= push_prob * (1.8 if vuln[i] >= med_vuln else 0.4) or (v_np[i] < 1e-6 and bv_np[i] < 1e-6):
+        if envs.pusher.active_count(i) >= 2:
+            continue
+        if rng.random() >= eff_prob * (1.8 if vuln[loc_i] >= med_vuln else 0.4) or (v_np[loc_i] < 1e-6 and bv_np[loc_i] < 1e-6):
             continue
 
         d = envs.datas[i]
@@ -431,20 +635,28 @@ def apply_critic_adv_push(
         cy, sy = math.cos(yaw), math.sin(yaw)
         rot = np.array([[cy, -sy], [sy, cy]])
 
-        if v_np[i] > 1e-6:
-            d.qvel[:2] += float(rng.uniform(0.45, 1.)) * 0.20 * scale * (rot @ dv_dir[i])
-        if w_np[i] > 1e-6:
-            d.qvel[3:5] += float(rng.uniform(0.45, 1.)) * 0.40 * scale * (rot @ dw_dir[i])
-        if bv_np[i] > 1e-6:
-            bv_w = float(rng.uniform(0.40, 0.90)) * 0.16 * scale * (rot @ dbv_dir[i])
-            d.qvel[envs.ball_dof_adr : envs.ball_dof_adr + 2] += bv_w
-            d.qvel[envs.ball_dof_adr + 3] += -bv_w[1] / envs.ball_radius
-            d.qvel[envs.ball_dof_adr + 4] += bv_w[0] / envs.ball_radius
+        p_ball = float(ball_vuln[loc_i] / max(vuln[loc_i], 1e-6))
+        if bv_np[loc_i] > 1e-6 and rng.random() < np.clip(p_ball, 0.20, 0.65):
+            target = 'ball'
+            wdir = rot @ dbv_dir[loc_i]
+        else:
+            target = 'torso' if (w_np[loc_i] > 0.6 * v_np[loc_i] or rng.random() < 0.55) else 'pelvis'
+            wdir = rot @ dv_dir[loc_i]
 
-        cooldown[i] = int(rng.integers(45, 95))
-        pushed[i] = True
+        az = math.atan2(float(wdir[1]), float(wdir[0])) + float(rng.uniform(-0.22, 0.22))
+        speed = (2.0 + 4.4 * scale) * float(rng.uniform(0.75, 1.05)) * (0.94 if target == 'ball' else 1.0)
+        envs.pusher.launch(
+            d, int(envs.steps[i]), rng, env_idx = i, target = target, az = az, speed = speed,
+            torso_geom = envs.torso_geom, pelvis_geom = envs.pelvis_geom, ball_body = envs.ball_body,
+            ball_dof_adr = envs.ball_dof_adr, ball_radius = envs.ball_radius,
+            proj_qadrs = envs.proj_qpos_adrs, proj_vadrs = envs.proj_dof_adrs, proj_half_h = envs.proj_half_h,
+            eval_mode = False, tag = 'ADV'
+        )
+        envs.proj_throws[i] += 1
+        cooldown[i] = int(rng.integers(55, 110))
+        launched[i] = True
 
-    return pushed
+    return launched
 
 # world model & critic wrappers (pure physics world model, command-conditioned critic)
 
@@ -474,10 +686,10 @@ class AugCritic(Critic):
     def __init__(self, **kwargs):
         super().__init__(dim_state = DIM_STATE, dim_goal = DIM_CMD, dim_sim_context = 0, **kwargs)
 
-    def latent(self, state: Tensor, goal = None, sim_context = None, **kwargs) -> Tensor:
+    def _prepare_input(self, state: Tensor, goal = None, sim_context = None, **kwargs) -> Tensor:
         if state.shape[-1] == DIM_AUG_STATE and not exists(goal):
             state, goal = state[..., :DIM_STATE], state[..., DIM_STATE:DIM_AUG_STATE]
-        return super().latent(state, goal = goal, sim_context = sim_context, **kwargs)
+        return super()._prepare_input(state, goal = goal, sim_context = sim_context, **kwargs)
 
 # environment
 
@@ -494,6 +706,7 @@ class AsimovBallEnvs:
         fixed_cmd: float | None = None,
         push_scale = 0.,
         eval_push = False,
+        clean_env_frac = 0.25,
     ):
         self.model = model
         self.num_envs = num_envs
@@ -504,16 +717,30 @@ class AsimovBallEnvs:
         self.fixed_cmd = fixed_cmd
         self.eval_push = bool(eval_push)
         self.pusher = BallAdversarialPush(scale = push_scale)
+        num_clean = 0 if (eval_push or num_envs < 4) else int(round(num_envs * float(np.clip(clean_env_frac, 0., 0.75))))
+        self.push_env_mask = np.ones(num_envs, dtype = bool)
+        self.push_env_mask[:num_clean] = False
 
         gid = lambda t, n: mujoco.mj_name2id(model, t, n)
         self.floor_geom = gid(mujoco.mjtObj.mjOBJ_GEOM, 'floor')
         self.ball_body = gid(mujoco.mjtObj.mjOBJ_BODY, 'rolling_ball')
         self.ball_geom = gid(mujoco.mjtObj.mjOBJ_GEOM, 'rolling_ball_geom')
         self.ball_radius = float(model.geom_size[self.ball_geom, 0])
+        self.torso_geom = gid(mujoco.mjtObj.mjOBJ_GEOM, 'waist_yaw_link_collision')
+        self.pelvis_geom = gid(mujoco.mjtObj.mjOBJ_GEOM, 'pelvis_collision')
 
         ball_jnt = gid(mujoco.mjtObj.mjOBJ_JOINT, 'ball_freejoint')
         self.ball_qpos_adr = int(model.jnt_qposadr[ball_jnt])
         self.ball_dof_adr = int(model.jnt_dofadr[ball_jnt])
+
+        self.proj_bodies = np.array([gid(mujoco.mjtObj.mjOBJ_BODY, s[0]) for s in PROJ_SPECS], dtype = np.int64)
+        self.proj_geoms = np.array([gid(mujoco.mjtObj.mjOBJ_GEOM, f'{s[0]}_geom') for s in PROJ_SPECS], dtype = np.int64)
+        proj_jnts = [gid(mujoco.mjtObj.mjOBJ_JOINT, f'{s[0]}_jnt') for s in PROJ_SPECS]
+        self.proj_qpos_adrs = np.array([int(model.jnt_qposadr[j]) for j in proj_jnts], dtype = np.int64)
+        self.proj_dof_adrs = np.array([int(model.jnt_dofadr[j]) for j in proj_jnts], dtype = np.int64)
+        self.proj_half_h = np.array([float(s[2][0]) for s in PROJ_SPECS], dtype = np.float64)
+        self.proj_geom_to_slot = {int(g): k for k, g in enumerate(self.proj_geoms)}
+        self.humanoid_bodies = frozenset(b for b in range(1, model.nbody) if b != self.ball_body and b not in set(self.proj_bodies.tolist()))
 
         self.foot_sole_geoms = np.array([gid(mujoco.mjtObj.mjOBJ_GEOM, f'{s}_foot_sole_collision') for s in FEET], dtype = np.int64)
         self.foot_geom_sets = [
@@ -533,6 +760,9 @@ class AsimovBallEnvs:
         d0 = mujoco.MjData(model)
         mujoco.mj_resetData(model, d0)
         d0.qpos[self.ball_qpos_adr : self.ball_qpos_adr + 7] = [0., 0., self.ball_radius, 1., 0., 0., 0.]
+        for k in range(NUM_PROJ):
+            q = int(self.proj_qpos_adrs[k])
+            d0.qpos[q : q + 7] = [PROJ_PARK_XY + 4. * k, PROJ_PARK_XY, float(self.proj_half_h[k]) + 1e-3, 1., 0., 0., 0.]
         d0.qpos[2] = 2. * self.ball_radius + 0.65
         for i, name in enumerate(self.joint_names):
             d0.qpos[7 + i] = d0.ctrl[i] = STAND_POSE.get(name, 0.)
@@ -555,6 +785,10 @@ class AsimovBallEnvs:
         self.states = np.zeros((num_envs, DIM_STATE), dtype = np.float32)
         self.contacts = np.zeros((num_envs, NUM_FEET), dtype = np.float32)
         self.last_push_labels = [''] * num_envs
+        self.last_launch_labels = [''] * num_envs
+        self.proj_throws = np.zeros(num_envs, dtype = np.int64)
+        self.proj_hits_humanoid = np.zeros(num_envs, dtype = np.int64)
+        self.proj_hits_ball = np.zeros(num_envs, dtype = np.int64)
         self._vel_bufs = [np.zeros(6, dtype = np.float64) for _ in range(num_envs)]
         self._pool = ThreadPoolExecutor(max_workers = min(8, num_envs)) if num_envs >= 8 else None
         self.reset_all()
@@ -575,12 +809,26 @@ class AsimovBallEnvs:
         mag = float(rng.uniform(min(0.08, 0.35 * self.cmd_max), self.cmd_max))
         return mag if u < 0.625 else -mag
 
-    def _scan_contacts(self, d: mujoco.MjData) -> tuple[np.ndarray, bool]:
-        c, bad = np.zeros(NUM_FEET, dtype = np.float32), False
+    def _scan_contacts(self, d: mujoco.MjData) -> tuple[np.ndarray, bool, list[tuple[int, str]]]:
+        c, bad, proj_hits = np.zeros(NUM_FEET, dtype = np.float32), False, []
+        ncon = d.ncon
+        if ncon == 0:
+            return c, bad, proj_hits
         fg, bg, s0, s1, all_f = self.floor_geom, self.ball_geom, self.foot_geom_sets[0], self.foot_geom_sets[1], self.all_foot_geoms
+        p2s, hum_b, bodyid = self.proj_geom_to_slot, self.humanoid_bodies, self.model.geom_bodyid
+        geoms = d.contact.geom[:ncon]
 
-        for ci in range(d.ncon):
-            g1, g2 = int(d.contact[ci].geom1), int(d.contact[ci].geom2)
+        for ci in range(ncon):
+            g1, g2 = int(geoms[ci, 0]), int(geoms[ci, 1])
+            sp1, sp2 = p2s.get(g1), p2s.get(g2)
+            if exists(sp1) or exists(sp2):
+                slot = sp1 if exists(sp1) else sp2
+                other = g2 if exists(sp1) else g1
+                if other == bg:
+                    proj_hits.append((slot, 'ball'))
+                elif other != fg and int(bodyid[other]) in hum_b:
+                    proj_hits.append((slot, 'humanoid'))
+                continue
             if g1 == fg or g2 == fg:
                 if (g2 if g1 == fg else g1) != bg:
                     bad = True
@@ -592,7 +840,7 @@ class AsimovBallEnvs:
                     c[1] = 1.
                 elif other not in all_f:
                     bad = True
-        return c, bad
+        return c, bad, proj_hits
 
     def _extract_state(self, d: mujoco.MjData, vel_buf: np.ndarray) -> tuple[np.ndarray, float, float, float]:
         mujoco.mj_subtreeVel(self.model, d)
@@ -671,8 +919,16 @@ class AsimovBallEnvs:
             d.qvel[self.ball_dof_adr + 4] = init_ball_vx / self.ball_radius
 
         d.ctrl[:] = self.home_ctrl
-        self.pusher.reset(d, rng, env_idx = i, eval_mode = self.eval_push)
+        self.pusher.reset(
+            d, rng, env_idx = i,
+            proj_qadrs = self.proj_qpos_adrs, proj_vadrs = self.proj_dof_adrs, proj_half_h = self.proj_half_h,
+            eval_mode = self.eval_push
+        )
         self.last_push_labels[i] = ''
+        self.last_launch_labels[i] = ''
+        self.proj_throws[i] = 0
+        self.proj_hits_humanoid[i] = 0
+        self.proj_hits_ball[i] = 0
         mujoco.mj_forward(self.model, d)
 
         self.steps[i] = 0
@@ -682,7 +938,7 @@ class AsimovBallEnvs:
             else self.horizon + 1
         )
         self.states[i], _, _, _ = self._extract_state(d, self._vel_bufs[i])
-        self.contacts[i], _ = self._scan_contacts(d)
+        self.contacts[i], _, _ = self._scan_contacts(d)
 
     def reset_all(self, *, clean = False, cmd: float | None = None, init_ball_vx: float = 0.):
         for i in range(self.num_envs):
@@ -693,21 +949,61 @@ class AsimovBallEnvs:
 
     def _step_one(self, i, act_i, next_states, next_contacts, next_cmds, terms, truncs, pushed, auto_reset):
         d = self.datas[i]
-        pushed[i], self.last_push_labels[i] = self.pusher.step(
-            d, int(self.steps[i]), self.rngs[i], env_idx = i,
-            ball_body = self.ball_body, ball_dof_adr = self.ball_dof_adr,
-            ball_radius = self.ball_radius, foot_sites = self.foot_sites, eval_mode = self.eval_push
-        )
+        if self.push_env_mask[i]:
+            launched, launch_lbl = self.pusher.step(
+                d, int(self.steps[i]), self.rngs[i], env_idx = i,
+                torso_geom = self.torso_geom, pelvis_geom = self.pelvis_geom,
+                ball_body = self.ball_body, ball_dof_adr = self.ball_dof_adr,
+                ball_radius = self.ball_radius, foot_sites = self.foot_sites,
+                proj_qadrs = self.proj_qpos_adrs, proj_vadrs = self.proj_dof_adrs, proj_half_h = self.proj_half_h,
+                eval_mode = self.eval_push
+            )
+        else:
+            launched, launch_lbl = False, ''
+        if launched:
+            self.proj_throws[i] += 1
+        self.last_launch_labels[i] = launch_lbl
+        self.last_push_labels[i] = ''
 
         d.ctrl[:] = np.clip(self.home_ctrl + ACTION_SCALE * act_i, self.joint_lo, self.joint_hi)
-        mujoco.mj_step(self.model, d, nstep = N_SUBSTEPS)
+
+        ct = np.zeros(NUM_FEET, dtype = np.float32)
+        bad_contact = False
+        step_hits: list[tuple[int, str]] = []
+        if self.pusher.has_nearby_active(d, i, self.ball_body, self.proj_qpos_adrs):
+            for _ in range(N_SUBSTEPS):
+                mujoco.mj_step(self.model, d, nstep = 1)
+                sub_c, sub_bad, sub_hits = self._scan_contacts(d)
+                ct = np.maximum(ct, sub_c)
+                bad_contact = bad_contact or sub_bad
+                if sub_hits:
+                    step_hits.extend(sub_hits)
+        else:
+            mujoco.mj_step(self.model, d, nstep = N_SUBSTEPS)
+            ct, bad_contact, step_hits = self._scan_contacts(d)
+
         self.steps[i] += 1
+
+        if step_hits:
+            pushed[i] = True
+            seen_pairs = set()
+            for slot, target_hit in step_hits:
+                if (slot, target_hit) in seen_pairs:
+                    continue
+                seen_pairs.add((slot, target_hit))
+                is_first, hit_lbl = self.pusher.record_hit(i, slot, target_hit, int(self.steps[i]))
+                if hit_lbl:
+                    self.last_push_labels[i] = hit_lbl
+                if is_first:
+                    if target_hit == 'ball':
+                        self.proj_hits_ball[i] += 1
+                    else:
+                        self.proj_hits_humanoid[i] += 1
 
         if not (np.isfinite(d.qpos).all() and np.isfinite(d.qvel).all()):
             next_states[i], next_contacts[i], terms[i] = self.states[i], 0., True
         else:
             st, upright, pelvis_h, com_dist = self._extract_state(d, self._vel_bufs[i])
-            ct, bad_contact = self._scan_contacts(d)
             next_states[i], next_contacts[i] = st, ct
             terms[i] = (upright < 0.55) or (pelvis_h < 0.34) or (com_dist > 0.32) or bad_contact
             truncs[i] = (self.steps[i] >= self.horizon) and not terms[i]
@@ -891,6 +1187,9 @@ def evaluate_cmd_mode(
 
     alive = np.ones(num_episodes, dtype = bool)
     surv, ball_x_end = np.zeros(num_episodes, dtype = np.int64), np.zeros(num_episodes)
+    ep_throws = np.zeros(num_episodes, dtype = np.int64)
+    ep_hum_hits = np.zeros(num_episodes, dtype = np.int64)
+    ep_ball_hits = np.zeros(num_episodes, dtype = np.int64)
     strikes, air_run = np.zeros((num_episodes, NUM_FEET), dtype = np.int64), np.zeros((num_episodes, NUM_FEET), dtype = np.int64)
     prev_c, peak_clr = envs.contacts > 0.5, np.zeros((num_episodes, NUM_FEET))
     bvx_err, bvx_vals, com_errs, aligns, slips, clear_mm, da_sq = [], [], [], [], [], [], []
@@ -931,6 +1230,9 @@ def evaluate_cmd_mode(
                 com_errs.append(float(np.linalg.norm(next_st[i, 60:62])) * 100.)
                 aligns.append(float(next_st[i, 71:73].mean()))
                 slips.append(float(np.linalg.norm(next_st[i, 73:77].reshape(2, 2), axis = -1).mean()))
+                ep_throws[i] = envs.proj_throws[i]
+                ep_hum_hits[i] = envs.proj_hits_humanoid[i]
+                ep_ball_hits[i] = envs.proj_hits_ball[i]
                 if not term[i]:
                     ball_x_end[i] = float(envs.datas[i].qpos[envs.ball_qpos_adr])
                 surv[i] += 1
@@ -957,6 +1259,9 @@ def evaluate_cmd_mode(
         steps = float(strikes.sum(axis = 1).mean()),
         clear_mm = float(np.mean(clear_mm)) if clear_mm else 0.,
         da_rms = float(math.sqrt(np.mean(da_sq))) if da_sq else 0.,
+        proj_throws = float(ep_throws.mean()),
+        proj_hits_humanoid = float(ep_hum_hits.mean()),
+        proj_hits_ball = float(ep_ball_hits.mean()),
     )
 
 @torch.no_grad()
@@ -988,13 +1293,13 @@ def evaluate_circus_routine(
     renderer = mujoco.Renderer(model, height = 480, width = 640) if exists(render_path) else None
     cam = mujoco.MjvCamera() if exists(render_path) else None
     if exists(cam):
-        cam.type, cam.distance, cam.azimuth, cam.elevation = mujoco.mjtCamera.mjCAMERA_FREE, 3.05, 118, -11
-        cam.lookat[:] = [0., 0., 0.92]
+        cam.type, cam.distance, cam.azimuth, cam.elevation = mujoco.mjtCamera.mjCAMERA_FREE, 3.35, 118, -11
+        cam.lookat[:] = [0., 0., 0.98]
 
     frames, vel_errs, ball_xs = [], [], []
-    surv_steps = push_ttl = 0
+    surv_steps = push_ttl = launch_ttl = 0
     max_x = min_x = fwd_peak_x = heading_dist = 0.
-    push_banner = ''
+    push_banner = launch_banner = ''
 
     with temp_eval(actor):
         for t in range(total_steps):
@@ -1009,8 +1314,14 @@ def evaluate_circus_routine(
             com_cm = float(np.linalg.norm(next_st[0, 60:62])) * 100.
             heading_dist += bvx * STEP_DT
 
+            if envs.last_launch_labels[0]:
+                launch_banner, launch_ttl = envs.last_launch_labels[0], 18
+            elif launch_ttl > 0:
+                launch_ttl -= 1
+
             if pushed[0] and envs.last_push_labels[0]:
-                push_banner, push_ttl = envs.last_push_labels[0], 18
+                push_banner, push_ttl = envs.last_push_labels[0], 20
+                launch_ttl = 0
             elif push_ttl > 0:
                 push_ttl -= 1
 
@@ -1033,14 +1344,20 @@ def evaluate_circus_routine(
                 draw.text((20, 20), f'{arrow} {lbl_t:14s} | cmd {cmd_t:+.2f} m/s | v {bvx:+.2f} m/s | dist {heading_dist:+.2f}m | CoM {com_cm:4.1f}cm', fill = col)
 
                 if push_ttl > 0:
-                    draw.rectangle([12, 46, 220, 72], fill = (175, 32, 32))
+                    draw.rectangle([12, 46, 305, 72], fill = (180, 32, 32))
                     draw.text((20, 52), f'! {push_banner}', fill = (255, 250, 240))
+                elif launch_ttl > 0:
+                    draw.rectangle([12, 46, 305, 72], fill = (165, 105, 20))
+                    draw.text((20, 52), f'>> {launch_banner}', fill = (255, 250, 240))
                 frames.append(np.asarray(img))
 
             surv_steps += 1
             if term[0]:
                 break
 
+    rt_throws = int(envs.proj_throws[0])
+    rt_hum_hits = int(envs.proj_hits_humanoid[0])
+    rt_ball_hits = int(envs.proj_hits_ball[0])
     envs.close()
     if exists(renderer):
         renderer.close()
@@ -1052,14 +1369,14 @@ def evaluate_circus_routine(
 
             if exists(filmstrip_path) and len(frames) >= 8:
                 idxs = np.linspace(0, len(frames) - 1, 8, dtype = int)
-                fig, axes = plt.subplots(2, 4, figsize = (16, 7.2), dpi = 130)
+                fig, axes = plt.subplots(2, 4, figsize = (16, 7.6), dpi = 130)
                 for ax, idx in zip(axes.flat, idxs):
                     ax.imshow(frames[idx])
                     ax.set_title(f't = {idx * STEP_DT:.1f}s ({label_seq[idx]})', fontsize = 9.5, pad = 5)
                     ax.axis('off')
-                suf = ' + Adversarial Pushes' if push_scale > 0. else ''
+                suf = ' + Thrown Spheres & Cubes' if push_scale > 0. else ''
                 fig.suptitle(f'SuperMimic Asimov-1 — Rolling Sphere Routine{suf}', fontsize = 13, fontweight = 'bold', y = 0.98)
-                fig.tight_layout(rect = (0., 0., 1., 0.94), h_pad = 1.4)
+                fig.tight_layout(rect = (0., 0., 1., 0.94), h_pad = 1.8)
                 fig.savefig(filmstrip_path, bbox_inches = 'tight')
                 plt.close(fig)
 
@@ -1071,6 +1388,9 @@ def evaluate_circus_routine(
         routine_end_x = float(ball_xs[-1]) if ball_xs else 0.,
         routine_span_x = float(max_x - min_x),
         routine_heading_dist = float(heading_dist),
+        routine_throws = rt_throws,
+        routine_hits_humanoid = rt_hum_hits,
+        routine_hits_ball = rt_ball_hits,
     )
 
 @torch.no_grad()
@@ -1100,6 +1420,9 @@ def evaluate_asimov_ball(
         ev_return = float((still['ret'] + fwd['ret'] + bwd['ret']) / 3.),
         ev_survival = float((still['surv'] + fwd['surv'] + bwd['surv']) / 3.),
         ev_push_surv = float(0.5 * (p_st['surv'] + p_fw['surv'])),
+        ev_push_throws = float(0.5 * (p_st['proj_throws'] + p_fw['proj_throws'])),
+        ev_push_hum_hits = float(0.5 * (p_st['proj_hits_humanoid'] + p_fw['proj_hits_humanoid'])),
+        ev_push_ball_hits = float(0.5 * (p_st['proj_hits_ball'] + p_fw['proj_hits_ball'])),
         ev_still_surv = still['surv'], ev_still_x = still['ball_x'],
         ev_fwd_surv = fwd['surv'], ev_fwd_x = fwd['ball_x'], ev_fwd_bvx = fwd['bvx'], ev_fwd_steps = fwd['steps'],
         ev_bwd_surv = bwd['surv'], ev_bwd_x = bwd['ball_x'], ev_bwd_bvx = bwd['bvx'], ev_bwd_steps = bwd['steps'],
@@ -1121,7 +1444,7 @@ def save_convergence_plot(history: list[dict], out_path: Path, target_surv = 0.9
     panels = (
         ('Mean Episode Return', 'Return', None, (('ev_return', 1., '-o', '#1f77b4', 'Mean Return (0 / + / -)'),)),
         ('Rolling Sphere Travel (7s)', 'Meters', None, (('ev_fwd_x', 1., '-o', '#e76f51', 'Forward (+0.4 m/s)'), ('ev_bwd_x', 1., '--s', '#2a9d8f', 'Backward (-0.4 m/s)'), ('ev_still_x', 1., ':^', '#6c757d', 'Still (0.0 m/s)'))),
-        ('Survival: Clean, Routine & Pushed', '%', (target_surv * 100., f'{target_surv*100:.0f}% Target'), (('ev_survival', 100., '-o', '#2a9d8f', '3-Mode Clean %'), ('routine_surv', 100., '--s', '#e76f51', '14s Routine %'), ('ev_push_surv', 100., ':^', '#457b9d', 'Adversarial Push %'))),
+        ('Survival: Clean, Routine & Pushed', '%', (target_surv * 100., f'{target_surv*100:.0f}% Target'), (('ev_survival', 100., '-o', '#2a9d8f', '3-Mode Clean %'), ('routine_surv', 100., '--s', '#e76f51', '14s Routine %'), ('ev_push_surv', 100., ':^', '#457b9d', 'Thrown Spheres/Cubes %'))),
         ('Ball Velocity Tracking', 'm/s', None, (('ev_fwd_bvx', 1., '-o', '#e76f51', 'Fwd ball vx'), ('ev_bwd_bvx', 1., '--s', '#457b9d', 'Bwd ball vx'), ('ev_vel_mae', 1., ':^', '#264653', 'Mean |v - cmd|'))),
         ('Curriculum & Balance Precision', 'Value', None, (('ev_com_cm', 1., '-o', '#264653', 'CoM Offset (cm)'), ('cmd_max', 10., '--s', '#e76f51', 'Cmd Max (×10 m/s)'), ('push_level', 10., ':^', '#457b9d', 'Push Level (×10)'))),
         ('World Model & Contact Aux', 'Value', None, (('wm_loss', 1., '-o', '#1f77b4', 'WM loss'), ('contact_foot_acc', 1., '--s', '#2a9d8f', 'Foot-Ball Contact Acc'))),
@@ -1140,7 +1463,7 @@ def save_convergence_plot(history: list[dict], out_path: Path, target_surv = 0.9
     axes[0, 2].set_ylim(-5, 105)
     axes[1, 0].axhline(EVAL_SPEED, color = '#e76f51', ls = ':', lw = 1., alpha = 0.6)
     axes[1, 0].axhline(-EVAL_SPEED, color = '#457b9d', ls = ':', lw = 1., alpha = 0.6)
-    fig.suptitle('SuperMimic Asimov-1 (25-DoF) — Rolling Sphere Balance + Adversarial Push Hardening', fontsize = 12, fontweight = 'bold')
+    fig.suptitle('SuperMimic Asimov-1 (25-DoF) — Rolling Sphere Balance + Adversarial Projectile Hardening', fontsize = 12, fontweight = 'bold')
     fig.tight_layout()
     fig.savefig(out_path, bbox_inches = 'tight')
     plt.close(fig)
@@ -1151,6 +1474,8 @@ def train(
     out_dir = './results_asimov_ball',
     ckpt_path = './asimov-ball.pt',
     resume = False,
+    resume_from: str | None = None,
+    init_push_level: float | None = None,
     seed = 42,
     num_iterations = 1000,
     num_envs = 48,
@@ -1168,6 +1493,8 @@ def train(
     use_popart = True,
     use_contact_aux = True,
     contact_aux_weight = 0.25,
+    critic_heads = 2,
+    critic_smoothness = 1e-3,
     max_push_scale = 1.0,
     target_surv = 0.92,
     eval_every = 20,
@@ -1196,7 +1523,8 @@ def train(
     ).to(dev)
     critic = AugCritic(
         dim_hiddens = (384, 256), activation = SiLU(), normed_mlp = True,
-        state_normalizer = world_model.state_normalizer, use_popart = use_popart, popart_beta = 1e-2
+        state_normalizer = world_model.state_normalizer, use_popart = use_popart, popart_beta = 1e-2,
+        num_heads = critic_heads, smoothness_weight = critic_smoothness
     ).to(dev)
     reward_fn = AsimovBallReward().to(dev)
 
@@ -1231,12 +1559,16 @@ def train(
             )
             ev['pushed_routine_surv'] = ev_p['routine_surv']
             ev['pushed_routine_dist'] = ev_p['routine_heading_dist']
+            ev['pushed_routine_throws'] = ev_p['routine_throws']
+            ev['pushed_routine_hits_humanoid'] = ev_p['routine_hits_humanoid']
+            ev['pushed_routine_hits_ball'] = ev_p['routine_hits_ball']
         if ck.get('history'):
             save_convergence_plot(ck['history'], out_path / 'convergence.png', target_surv = target_surv)
         print(
             f'[EVAL] ckpt={ckpt_file} (it={ck.get("iteration", "?")}, steps={ck.get("total_steps", 0)//1000}k)\n'
             f'  survival : clean={ev["ev_survival"]*100:.1f}% (still={ev["ev_still_surv"]*100:.0f}% fwd={ev["ev_fwd_surv"]*100:.0f}% bwd={ev["ev_bwd_surv"]*100:.0f}%) | '
-            f'14s routine={ev["routine_surv"]*100:.1f}% | pushed={ev["ev_push_surv"]*100:.1f}% (rt {ev.get("pushed_routine_surv", 0.)*100:.1f}%)\n'
+            f'14s routine={ev["routine_surv"]*100:.1f}% | proj={ev["ev_push_surv"]*100:.1f}% (hits/ep: hum={ev["ev_push_hum_hits"]:.1f} ball={ev["ev_push_ball_hits"]:.1f} / {ev["ev_push_throws"]:.1f} throws; '
+            f'rt {ev.get("pushed_routine_surv", 0.)*100:.1f}% hits {ev.get("pushed_routine_hits_humanoid", 0)}h+{ev.get("pushed_routine_hits_ball", 0)}b/{ev.get("pushed_routine_throws", 0)})\n'
             f'  rolling  : fwd={ev["ev_fwd_x"]:+.2f}m ({ev["ev_fwd_bvx"]:+.2f} m/s, {ev["ev_fwd_steps"]:.0f} steps) | '
             f'bwd={ev["ev_bwd_x"]:+.2f}m ({ev["ev_bwd_bvx"]:+.2f} m/s) | routine dist={ev["routine_heading_dist"]:+.2f}m\n'
             f'  balance  : CoM={ev["ev_com_cm"]:.2f}cm | sole align={ev["ev_align"]*100:.1f}% | clear={ev["ev_clear_mm"]:.1f}mm | da={ev["ev_da_rms"]:.3f} | ret={ev["ev_return"]:.1f}',
@@ -1261,8 +1593,11 @@ def train(
     recent_mix = [(0.5, dict(max_age = 50_000)), (0.5, dict())]
     wmt = PhysWMTrainer(world_model, lr = 5e-4, weight_decay = 1e-2, lr_end = 5e-5, total_steps = 150 + num_iterations * 6)
 
+    resume_file = Path(resume_from) if exists(resume_from) else (latest_file if resume else None)
+    do_resume = exists(resume_file) and resume_file.exists()
+
     wm_init = 0.
-    if not (resume and latest_file.exists()):
+    if not do_resume:
         ar = np.zeros((num_envs, NUM_JOINTS), dtype = np.float32)
         for _ in range(80):
             cs, cc = train_envs.states.copy(), train_envs.cmds.copy()
@@ -1306,20 +1641,40 @@ def train(
     train_envs.cmd_max = train_envs.pusher.scale = 0.
     critic_push_cd = np.full(num_envs, 60, dtype = np.int64)
 
-    if resume and latest_file.exists():
-        ck = torch.load(latest_file, map_location = dev, weights_only = False)
+    critic_warmup_iters = 0
+    if do_resume:
+        ck = torch.load(resume_file, map_location = dev, weights_only = False)
         actor.load_state_dict(ck['actor'])
         ema_actor.ema_model.load_state_dict(ck.get('ema_actor', ck['actor']))
         supermimic.obs_normalizer.load_state_dict(ck['obs_normalizer'])
-        critic.load_state_dict(ck['critic'])
-        supermimic.sync_ema_critic()
+        try:
+            critic.load_state_dict(ck['critic'])
+            supermimic.sync_ema_critic()
+        except RuntimeError:
+            # preserve PopArt return scale stats from older single-head checkpoints & warm up twin critic before actor updates
+            if exists(getattr(critic, 'popart', None)):
+                for stat_name in ('mean', 'var', 'step'):
+                    k = f'popart.{stat_name}'
+                    if k in ck['critic']:
+                        getattr(critic.popart, stat_name).copy_(ck['critic'][k].to(dev))
+            critic_warmup_iters = 15
+            print(f'[RESUME] critic architecture changed (copied PopArt stats + {critic_warmup_iters}-iter twin-critic warmup)', flush = True)
         world_model.load_state_dict(ck['world_model'])
+        if exists(contact_head) and 'contact_head' in ck:
+            contact_head.load_state_dict(ck['contact_head'])
         if 'action_log_std' in ck and exists(po.action_log_std):
             po.action_log_std.data.copy_(ck['action_log_std'].to(dev).clamp(math.log(0.03), math.log(max_action_std)))
         start_iter, total_steps = int(ck.get('iteration', 0)) + 1, int(ck.get('total_steps', 0))
-        best_score, history = float(ck.get('best_score', -float('inf'))), list(ck.get('history', []))
-        train_envs.cmd_max, push_level = float(ck.get('cmd_max', 0.)), float(ck.get('push_level', 0.))
+        best_score = -float('inf') if exists(resume_from) else float(ck.get('best_score', -float('inf')))
+        history = list(ck.get('history', []))
+        train_envs.cmd_max = float(ck.get('cmd_max', 0.))
+        push_level = float(init_push_level) if exists(init_push_level) else float(ck.get('push_level', 0.))
         cur_lr = float(ck.get('cur_lr', init_lr))
+        for g in po.actor_optimizer.param_groups:
+            g['lr'] = cur_lr
+        if exists(po.bptt_optimizer):
+            for g in po.bptt_optimizer.param_groups:
+                g['lr'] = 0.5 * cur_lr
 
         # seed clean on-policy trajectories into replay buffer
         train_envs.pusher.scale = 0.
@@ -1337,7 +1692,7 @@ def train(
                     if done[i]:
                         buffer.end_episode(i)
         train_envs.pusher.scale = push_level * max_push_scale
-        print(f'[RESUME] iter={start_iter} steps={total_steps} cmd_max={train_envs.cmd_max:.2f} push={push_level:.2f}', flush = True)
+        print(f'[RESUME] from={resume_file} iter={start_iter} steps={total_steps} cmd_max={train_envs.cmd_max:.2f} push={push_level:.2f}', flush = True)
 
     train_envs.reset_all()
     t0 = time.perf_counter()
@@ -1345,19 +1700,22 @@ def train(
     def get_state():
         return np.concatenate([train_envs.states, train_envs.cmds], axis = -1)
 
+    collect_tick = 0
+
     def step_env(actions):
-        nonlocal total_steps
+        nonlocal total_steps, collect_tick
         act_np = actions.detach().cpu().numpy() if torch.is_tensor(actions) else np.asarray(actions, dtype = np.float32)
         cs, cc = train_envs.states.copy(), train_envs.cmds.copy()
 
-        critic_pushed = apply_critic_adv_push(critic, as_tensor(np.concatenate([cs, cc], axis = -1), device = dev), train_envs, push_level * max_push_scale, critic_push_cd) if push_level > 0.05 else np.zeros(num_envs, dtype = bool)
-        ns, nc, ncmd, term, trunc, bio_pushed = train_envs.step(act_np, auto_reset = True)
+        if push_level > 0.05 and critic_warmup_iters <= 0 and divisible_by(collect_tick, 4):
+            apply_critic_adv_push(critic, as_tensor(np.concatenate([cs, cc], axis = -1), device = dev), train_envs, push_level * max_push_scale, critic_push_cd, stride = 4)
+        collect_tick += 1
+        ns, nc, ncmd, term, trunc, impacted = train_envs.step(act_np, auto_reset = True)
         done = term | trunc
-        any_pushed = bio_pushed | critic_pushed
         critic_push_cd[done] = 50
 
         for i in range(num_envs):
-            buffer.store_step(i, state = cs[i], action = act_np[i], next_state = ns[i], contacts = nc[i], cmd = cc[i], is_clean = not bool(any_pushed[i]))
+            buffer.store_step(i, state = cs[i], action = act_np[i], next_state = ns[i], contacts = nc[i], cmd = cc[i], is_clean = not bool(impacted[i]))
             if done[i]:
                 buffer.end_episode(i)
         total_steps += num_envs
@@ -1401,6 +1759,7 @@ def train(
             actor = eval_actor.state_dict(), ema_actor = ema_actor.ema_model.state_dict(),
             obs_normalizer = supermimic.obs_normalizer.state_dict(), critic = critic.state_dict(),
             world_model = world_model.state_dict(), state_normalizer = world_model.state_normalizer.state_dict(),
+            contact_head = contact_head.state_dict() if exists(contact_head) else None,
             action_log_std = po.action_log_std.detach().cpu() if exists(po.action_log_std) else None,
             iteration = it, total_steps = total_steps, best_score = best_score,
             cmd_max = train_envs.cmd_max, push_level = push_level, cur_lr = cur_lr,
@@ -1415,32 +1774,57 @@ def train(
             old_dist = po.action_dist(roll.states, actions = roll.actions, episode_starts = roll.episode_starts, init_cache = roll.start_cache)
             old_loc, old_scale = old_dist.loc.detach(), old_dist.scale.detach()
 
-        imp = torch.randn((256, bptt_horizon, 9), device = dev) * (0.08 * push_level) if push_level >= 0.25 else None
+        saved_actor = {k: v.detach().clone() for k, v in actor.state_dict().items()} if critic_warmup_iters > 0 else None
+        saved_log_std = po.action_log_std.detach().clone() if (critic_warmup_iters > 0 and exists(po.action_log_std)) else None
+
+        # single-step impulsive impact shock inside WM-BPTT (mirrors discrete sphere/cube collision)
+        imp = None
+        if push_level >= 0.25 and bptt_updates > 0:
+            imp = torch.zeros((256, bptt_horizon, 9), device = dev)
+            hit_t = torch.randint(1, max(2, bptt_horizon - 2), (256,), device = dev)
+            hit_mask = (torch.rand(256, device = dev) < 0.65).float().unsqueeze(-1)
+            shock = torch.randn((256, 9), device = dev) * (0.14 * push_level) * hit_mask
+            imp[torch.arange(256, device = dev), hit_t] = shock
         with imagined_ball_push(supermimic.world_model, imp):
             stats = po.update(roll)
-        ema_actor.update()
 
-        if use_contact_aux:
+        if exists(saved_actor):
+            actor.load_state_dict(saved_actor)
+            if exists(saved_log_std):
+                po.action_log_std.data.copy_(saved_log_std)
+            po.actor_optimizer.state.clear()
+            if exists(po.bptt_optimizer):
+                po.bptt_optimizer.state.clear()
+            critic_warmup_iters -= 1
+            if critic_warmup_iters == 0:
+                supermimic.sync_ema_critic()
+        else:
+            ema_actor.update()
+
+        if use_contact_aux and not exists(saved_actor):
             contact_stats = step_contact_aux()
             ema_actor.update()
             supermimic.update_ema()
 
         # adaptive per-dim Gaussian KL learning rate
-        with torch.no_grad(), temp_eval(actor):
-            new_dist = po.action_dist(roll.states, actions = roll.actions, episode_starts = roll.episode_starts, init_cache = roll.start_cache)
-            kl = kl_divergence(Normal(old_loc, old_scale), new_dist).mean().item()
+        if not exists(saved_actor):
+            with torch.no_grad(), temp_eval(actor):
+                new_dist = po.action_dist(roll.states, actions = roll.actions, episode_starts = roll.episode_starts, init_cache = roll.start_cache)
+                kl = kl_divergence(Normal(old_loc, old_scale), new_dist).mean().item()
 
-        if kl > desired_kl * 2.0:
-            cur_lr = max(4e-5, cur_lr / 1.5)
-        elif kl < desired_kl * 0.5:
-            cur_lr = min(1.2e-3, cur_lr * 1.5)
-        for g in po.actor_optimizer.param_groups:
-            g['lr'] = cur_lr
-        if exists(po.bptt_optimizer):
-            for g in po.bptt_optimizer.param_groups:
-                g['lr'] = 0.5 * cur_lr
-        if exists(po.action_log_std):
-            po.action_log_std.data.clamp_(max = math.log(std_cap))
+            if kl > desired_kl * 2.0:
+                cur_lr = max(4e-5, cur_lr / 1.5)
+            elif kl < desired_kl * 0.5:
+                cur_lr = min(1.2e-3, cur_lr * 1.5)
+            for g in po.actor_optimizer.param_groups:
+                g['lr'] = cur_lr
+            if exists(po.bptt_optimizer):
+                for g in po.bptt_optimizer.param_groups:
+                    g['lr'] = 0.5 * cur_lr
+            if exists(po.action_log_std):
+                po.action_log_std.data.clamp_(max = math.log(std_cap))
+        else:
+            kl = 0.
 
         sync_device(dev)
 
@@ -1532,6 +1916,9 @@ def train(
             filmstrip_path = out_path / 'filmstrip_asimov_ball_pushed.png',
         )
         final_ev['pushed_routine_surv'] = p_rt['routine_surv']
+        final_ev['pushed_routine_throws'] = p_rt['routine_throws']
+        final_ev['pushed_routine_hits_humanoid'] = p_rt['routine_hits_humanoid']
+        final_ev['pushed_routine_hits_ball'] = p_rt['routine_hits_ball']
 
     best_ck['final'] = final_ev
     torch.save(best_ck, ckpt_file)
@@ -1541,7 +1928,8 @@ def train(
     elapsed = round(time.perf_counter() - t0, 1)
     (out_path / 'metrics.json').write_text(json.dumps(dict(history = history, final = final_ev, total_s = elapsed, ckpt_path = str(ckpt_file)), indent = 2))
     print(
-        f'[FINAL] ckpt={ckpt_file} | surv={final_ev["ev_survival"]*100:.1f}% (rt {final_ev["routine_surv"]*100:.1f}% push {final_ev["ev_push_surv"]*100:.1f}%) | '
+        f'[FINAL] ckpt={ckpt_file} | surv={final_ev["ev_survival"]*100:.1f}% (rt {final_ev["routine_surv"]*100:.1f}% proj {final_ev["ev_push_surv"]*100:.1f}% '
+        f'[{final_ev["ev_push_hum_hits"]:.1f}h+{final_ev["ev_push_ball_hits"]:.1f}b/{final_ev["ev_push_throws"]:.1f}t]) | '
         f'fwd={final_ev["ev_fwd_x"]:+.2f}m ({final_ev["ev_fwd_bvx"]:+.2f}m/s) | bwd={final_ev["ev_bwd_x"]:+.2f}m ({final_ev["ev_bwd_bvx"]:+.2f}m/s) | '
         f'com={final_ev["ev_com_cm"]:.2f}cm | da={final_ev["ev_da_rms"]:.3f} | time={elapsed:.1f}s',
         flush = True

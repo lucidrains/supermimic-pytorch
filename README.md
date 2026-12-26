@@ -215,7 +215,7 @@ $ uv run train_asimov_squat.py
 
 <img src="./assets/asimov/asimov_squat_convergence.png" width="700px"></img>
 
-Asimov-1 rolling sphere balance (`train_asimov_ball.py`) - trains a humanoid policy from scratch to balance and roll forward/backward on a `0.40 m` (`15 kg`) sphere using SuperMimic co-trained PPO + PCGrad(WM-BPTT), PopArt value normalization, 2-foot anticipatory contact prediction, minimal-action economy, and a 3-stage curriculum with biomechanical + critic-gradient (`-∇V`) adversarial pushes (`100%` clean 3-mode & 14s routine survival, `1.03 cm` mean CoM-over-apex precision, `97.5%` sole-tangent alignment, `+1.07 m` forward roll over 7s, `73.1%` survival under sustained `51–60 N` shoves & sphere kicks). Self-contained; auto-fetches assets and saves `asimov-ball.pt` in project root:
+Asimov-1 rolling sphere balance (`train_asimov_ball.py`) - trains a humanoid policy from scratch to balance and roll forward/backward on a `0.40 m` (`15 kg`) sphere using SuperMimic co-trained PPO + PCGrad(WM-BPTT), PopArt value normalization, 2-foot anticipatory contact prediction, minimal-action economy, and a 3-stage curriculum with biomechanical + critic-gradient (`-∇V`) adversarial throws of physical `1.6–2.5 kg` spheres and tumbling cubes aimed at both the humanoid (`torso`, `pelvis`) and the rolling circus sphere underneath (`100%` clean 3-mode & 14s routine survival, `1.14 cm` mean CoM-over-apex precision, `97.5%` sole-tangent alignment, `+1.13 m` forward roll over 7s, `99.4%` survival on the 14s projectile routine absorbing `10/10` direct hits [`6` humanoid + `4` sphere] and `59.6%` across the 7s `~5 m/s` projectile barrage). Self-contained; auto-fetches assets and saves `asimov-ball.pt` in project root:
 
 ```bash
 $ uv run train_asimov_ball.py
